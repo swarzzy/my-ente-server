@@ -193,6 +193,16 @@ class TestBackup(Base):
         out, _ = self.backup("--chunk-files", "2", "--dry-run")
         self.assertEqual(out, "")
 
+    def test_deleting_an_archive_that_is_already_gone(self):
+        a = self.bk.album(1, self.master, "A")
+        ids = [self.bk.file(1, [a], f"photo {i}".encode(), f"p{i}.jpg") for i in range(4)]
+        self.backup("--chunk-files", "2")
+        os.unlink(os.path.join(self.remote, "chunk-000001.7z"))  # a run deleted it, then stopped before recording that
+        self.drop(ids[0])
+        self.drop(ids[1])
+        self.backup("--chunk-files", "2")
+        self.assertEqual(self.archives(), ["chunk-000002.7z"])
+
     def test_names_are_stable_across_chunks(self):
         a = self.bk.album(1, self.master, "A")
         f1 = self.bk.file(1, [a], b"first", "same.jpg")

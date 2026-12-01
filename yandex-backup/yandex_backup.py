@@ -217,15 +217,18 @@ class Tools:
         self._run(["rclone", "copyto", local, tmp])
         self._run(["rclone", "moveto", tmp, self.remote_path(name)])
 
+    def exists(self, name):
+        p = self._run(["rclone", "lsf", self.remote_path(name)], check=False)
+        return p.returncode == 0 and bool(p.stdout.strip())
+
     def delete(self, name):
-        p = self._run(["rclone", "deletefile", self.remote_path(name)], check=False)
-        if p.returncode and "not found" not in (p.stderr + p.stdout).lower():
-            raise RuntimeError(f"rclone deletefile {name} failed (exit {p.returncode}): {p.stderr.strip()[-2000:]}")
+        """Delete NAME if the remote has it (a run that stopped after deleting it, before recording that, comes back)."""
+        if self.exists(name):
+            self._run(["rclone", "deletefile", self.remote_path(name)])
 
     def fetch(self, name, local):
         """True if the remote has NAME (now copied to LOCAL)."""
-        p = self._run(["rclone", "lsf", self.remote_path(name)], check=False)
-        if p.returncode or not p.stdout.strip():
+        if not self.exists(name):
             return False
         self._run(["rclone", "copyto", self.remote_path(name), local])
         return True
