@@ -363,7 +363,8 @@ class TestSafety(Base):
         self.assertIn("--force-new", err)
         self.assertEqual(self.stamps(), before)
         # the new numbering has fewer chunks: the old chunk-000003 must not survive to be restored
-        self.backup("--chunk-files", "3", "--force-new")
+        _, err = self.backup("--chunk-files", "3", "--force-new")
+        self.assertIn("done: 2 chunks uploaded, 1 deleted", err)
         self.assertEqual(self.archives(), ["chunk-000001.7z", "chunk-000002.7z"])
         self.assertEqual(len(self.restore()[0]), 5)
 

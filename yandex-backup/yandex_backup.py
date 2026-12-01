@@ -463,6 +463,7 @@ def cmd_run(args):
         for n in sorted(tools.listing()):
             if n.startswith("chunk-") and (n.endswith(".partial") or n.endswith(".7z")) and n not in known:
                 tools.delete_now(n)
+                deleted += 1
                 log(f"deleted {n} from the remote: no chunk of {MANIFEST} holds it")
     log(f"done: {uploaded} chunks uploaded, {deleted} deleted"
         + (f", {kept} kept as they were because files failed" if kept else "")
