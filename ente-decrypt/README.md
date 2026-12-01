@@ -51,14 +51,18 @@ OUT/state.jsonl           the log: one line per file
 
 - Names and dates are the ones shown in Ente, edits included. Each file's modification time is the photo's date.
 - Two files with one name in an album: `name.jpg`, `name (1).jpg`. Two albums with one name: the newer one gets `Name (<id>)`.
+  An album whose name starts with a dot, or is `state.jsonl`, gets a leading `_` (`OUT/.partial` and the log are the tool's).
 - A live photo becomes `NAME.<image ext>` and `NAME.<video ext>` side by side (tested with one the web app paired at upload:
   the app pairs an image and a video only when both carry creation dates within 24 h).
 - Videos stream in 4 MB chunks like photos: their size does not matter.
 - Every file is checked against the hash the uploading app stored; a file that does not match fails.
+- A file whose edited name or date can't be read is still decrypted, under its original name, and logged `ok` with a
+  `warnings` field; `status` lists those files.
 
 Each file is decrypted into `OUT/.partial`, checked, then moved into place, and only then logged `ok`. An interrupted run
-resumes where it stopped, and a file logged `ok` is never done again. A missing or damaged object fails only that file: it is
-logged `failed` and retried after the new files on the next run. Exit status 1 if any file failed.
+resumes where it stopped, and a file logged `ok` is never done again. A missing or damaged object, a damaged database row
+or a file key that does not open fails only that file: it is logged `failed` and retried after the new files on the next
+run. Exit status 1 if any file failed.
 
 Not covered: albums other users shared with you, refreshing files whose name or date was edited after they were decrypted
 (decrypt into a new folder for that), and anything that writes back to Ente.

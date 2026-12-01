@@ -131,12 +131,13 @@ class FakeBackup:
                      is_deleted=cid in deleted_in, updation_time=1)
         return fid
 
-    def live(self, uid, albums, image, video, title, image_ext=".HEIC", video_ext=".MOV"):
+    def live(self, uid, albums, image, video, title, image_ext=".HEIC", video_ext=".MOV", mangle=None):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as z:
             z.writestr("image" + image_ext, image)
             z.writestr("video" + video_ext, video)
-        return self.file(uid, albums, buf.getvalue(), title, ftype=ed.FILE_TYPE_LIVE,
+        data = mangle(buf.getvalue()) if mangle else buf.getvalue()
+        return self.file(uid, albums, data, title, ftype=ed.FILE_TYPE_LIVE,
                          md_extra={"imageHash": ente_hash(image), "videoHash": ente_hash(video),
                                    "hash": ente_hash(image) + ":" + ente_hash(video)})
 
@@ -412,6 +413,88 @@ class TestDecrypt(Base):
         self.bk.write("ente_tables-2026-12-01.sql.gz")
         self.run_ok()
         self.assertTrue(os.path.exists(self.out + "/A/x.jpg"))
+
+    def test_damaged_rows_fail_only_their_file(self):
+        a = self.bk.album(1, self.master, "A")
+        bad_b64 = self.bk.file(1, [a], b"one", "one.jpg")
+        short = self.bk.file(1, [a], b"two", "two.jpg")
+        bad_zip = self.bk.live(1, [a], b"I" * 300, b"V" * 300, "L.HEIC",
+                               mangle=lambda z: z.replace(b"I" * 300, b"I" * 299 + b"X"))  # CRC error in the image
+        good = self.bk.file(1, [a], b"three", "three.jpg")
+        for r in self.bk.rows["files"]:
+            if r["file_id"] == bad_b64:
+                r["file_decryption_header"] = "!!not base64!!"
+            if r["file_id"] == short:
+                r["file_decryption_header"] = b64(b"short")
+        self.bk.write()
+        for _ in range(2):  # the next run gets past them too
+            rc, _, err = run("run", self.bk.root, "--out", self.out)
+            self.assertEqual(rc, 1, err)
+        last = {e["file_id"]: e for e in self.log() if "file_id" in e}
+        self.assertEqual(last[good]["status"], "ok")
+        self.assertIn("bad file decryption header", last[bad_b64]["error"])
+        self.assertIn("bad file decryption header", last[short]["error"])
+        self.assertIn("live photo zip unreadable (image)", last[bad_zip]["error"])
+        self.assertEqual(os.listdir(self.out + "/A"), ["three.jpg"])
+
+    def test_torn_last_line_does_not_swallow_the_next(self):
+        a = self.bk.album(1, self.master, "A")
+        f1 = self.bk.file(1, [a], b"x", "x.jpg")
+        f2 = self.bk.file(1, [a], b"y", "y.jpg")
+        self.bk.write()
+        self.run_ok("--batch", "1")
+        with open(os.path.join(self.out, ed.LOG_NAME), "a") as f:
+            f.write('{"file_id": 999, "status": "pen')  # a crash mid-write
+        self.run_ok()
+        ok = {e["file_id"] for e in ed.StateLog(self.out).last.values() if e["status"] == "ok"}
+        self.assertEqual(ok, {f1, f2})
+        self.assertEqual(sorted(os.listdir(self.out + "/A")), ["x.jpg", "y.jpg"])
+        lines = read(os.path.join(self.out, ed.LOG_NAME)).decode().splitlines()
+        self.assertEqual(lines[-3], '{"file_id": 999, "status": "pen')  # the torn line stays on its own
+        self.assertEqual(json.loads(lines[-2])["status"], "pending")  # ... and the next entry is intact
+
+    def test_album_names_that_clash_with_ours(self):
+        p = self.bk.album(1, self.master, ".partial")
+        s = self.bk.album(1, self.master, "state.jsonl")
+        self.bk.file(1, [p], b"p", "p.jpg")
+        self.bk.file(1, [s], b"s", "s.jpg")
+        self.bk.write()
+        self.run_ok("--batch", "1")
+        self.run_ok()  # the second run clears OUT/.partial: the album's file must not be there
+        self.assertEqual(read(self.out + "/_.partial/p.jpg"), b"p")
+        self.assertEqual(read(self.out + "/_state.jsonl/s.jpg"), b"s")
+
+    def test_file_key_that_does_not_open(self):
+        a = self.bk.album(1, self.master, "A")
+        bad = self.bk.file(1, [a], b"x", "x.jpg")
+        self.bk.file(1, [a], b"y", "y.jpg")
+        for r in self.bk.rows["collection_files"]:
+            if r["file_id"] == bad:
+                r["encrypted_key"] = b64(os.urandom(48))
+        self.bk.write()
+        rc, _, err = run("run", self.bk.root, "--out", self.out)
+        self.assertEqual(rc, 1)
+        self.assertIn(f"1 file keys did not open (these files fail): {bad}", err)
+        last = ed.StateLog(self.out).last
+        self.assertEqual(last[bad]["error"], "file key did not open")
+
+    def test_unreadable_edit_is_a_recorded_warning(self):
+        a = self.bk.album(1, self.master, "A")
+        fid = self.bk.file(1, [a], b"x", "orig.jpg", edited={"editedName": "new.jpg"})
+        for r in self.bk.rows["files"]:
+            if r["file_id"] == fid:
+                mm = json.loads(r["pub_magic_metadata"])
+                mm["data"] = b64(os.urandom(40))
+                r["pub_magic_metadata"] = json.dumps(mm)
+        self.bk.write()
+        self.run_ok()
+        self.assertTrue(os.path.exists(self.out + "/A/orig.jpg"))
+        e = ed.StateLog(self.out).last[fid]
+        self.assertEqual(e["status"], "ok")
+        self.assertIn("edited name and date unreadable", e["warnings"][0])
+        rc, out, _ = run("status", "--out", self.out)
+        self.assertIn("done with warnings: 1", out)
+        self.assertIn(f"{fid} A/orig.jpg: edited name", out)
 
     def test_copy_escapes(self):
         rows = ed.parse_copy(["COPY public.collections (collection_id, name, is_deleted) FROM stdin;\n",

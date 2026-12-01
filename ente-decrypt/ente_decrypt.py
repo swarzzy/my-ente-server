@@ -36,6 +36,7 @@ import subprocess
 import sys
 import time
 import zipfile
+import zlib
 from datetime import datetime, timezone
 
 try:
@@ -240,7 +241,7 @@ class Library:
         self.dedupe_albums()
         self.file_keys = {}     # file_id -> key
         self.file_albums = {}   # file_id -> [collection_id]
-        bad_keys = 0
+        self.bad_keys = set()   # file IDs whose key opened in none of their albums
         for cf in db["collection_files"]:
             cid = int(cf["collection_id"])
             if cid not in coll_keys or is_true(cf["is_deleted"]):
@@ -250,10 +251,13 @@ class Library:
             if fid not in self.file_keys:
                 try:
                     self.file_keys[fid] = box_open(cf["encrypted_key"], cf["key_decryption_nonce"], coll_keys[cid])
+                    self.bad_keys.discard(fid)
                 except Exception:
-                    bad_keys += 1
-        if bad_keys:
-            log(f"WARNING: {bad_keys} file keys did not open")
+                    self.bad_keys.add(fid)  # another album's copy of the key may still open
+        if self.bad_keys:
+            ids = sorted(self.bad_keys)
+            log(f"WARNING: {len(ids)} file keys did not open (these files fail): "
+                + ", ".join(map(str, ids[:20])) + (" ..." if len(ids) > 20 else ""))
         self.objects = {int(o["file_id"]): o["object_key"] for o in db["object_keys"]
                         if o["o_type"] == "file" and not is_true(o["is_deleted"])}
         self.files = {int(f["file_id"]): f for f in db["files"]
@@ -294,11 +298,14 @@ class Library:
         return safe_name(name, f"Album {cid}")
 
     def dedupe_albums(self):
-        """Two albums with the same name get separate folders; the older album (lower ID) keeps the plain name, so a
-        folder never changes name between runs."""
+        """Two albums with the same name get separate folders; the older album (lower ID) keeps the plain name, so a new
+        album never takes an existing folder's name (renaming an album in Ente does send its later files to a new folder).
+        A name starting with a dot or equal to the log's gets a leading "_": OUT/.partial and OUT/state.jsonl are ours."""
         seen = set()
         for cid in sorted(self.albums):
             name = self.albums[cid]
+            if name.startswith(".") or name.lower() == LOG_NAME:
+                name = "_" + name
             if name.lower() in seen:
                 name = f"{name} ({cid})"
             seen.add(name.lower())
@@ -311,13 +318,14 @@ class Library:
         """title, date (Unix seconds or None), file type, hash: Ente's metadata with the user's edits applied."""
         f, key = self.files[fid], self.file_keys[fid]
         md = json.loads(stream_open_blob(f["encrypted_metadata"], f["metadata_decryption_header"], key))
-        pub = {}
+        pub, warnings = {}, []
         if f.get("pub_magic_metadata"):
             try:
                 mm = json.loads(f["pub_magic_metadata"])
                 if mm and mm.get("data"):
                     pub = json.loads(stream_open_blob(mm["data"], mm["header"], key))
             except Exception:
+                warnings.append("edited name and date unreadable; used the original ones")
                 log(f"WARNING: file {fid}: cannot read its edited name and date; using the original ones")
         title = pub.get("editedName") or md.get("title") or ""
         when = pub.get("editedTime") or md.get("creationTime") or md.get("modificationTime")
@@ -328,6 +336,7 @@ class Library:
             "hash": md.get("hash"),
             "image_hash": md.get("imageHash"),
             "video_hash": md.get("videoHash"),
+            "warnings": warnings,
         }
 
 
@@ -340,7 +349,13 @@ class StateLog:
         self.path = os.path.join(out, LOG_NAME)
         self.header = None
         self.last = {}
+        self.torn = False  # the log ends mid-line (a crash during a write): the next append starts a new line first
         if os.path.exists(self.path):
+            with open(self.path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                if f.tell():
+                    f.seek(-1, os.SEEK_END)
+                    self.torn = f.read(1) != b"\n"
             with open(self.path, encoding="utf-8") as f:
                 for n, line in enumerate(f, 1):
                     if not line.strip():
@@ -361,10 +376,13 @@ class StateLog:
 
     def append(self, entry):
         data = json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n"
+        if self.torn:
+            data = "\n" + data
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        self.torn = False
 
     def start(self, user_id):
         if self.header is None:
@@ -427,7 +445,10 @@ def decrypt_object(src, header, key, dst):
     """Stream-decrypt SRC into DST. Returns (sha256, blake2b-512) of the plaintext. OSError: retry; Failed: give up."""
     sha, blake = hashlib.sha256(), hashlib.blake2b(digest_size=64)
     with open(src, "rb") as fin, open(dst, "wb") as fout:
-        stream = Stream(header, key)
+        try:
+            stream = Stream(header, key)
+        except Exception as e:
+            raise Failed(f"bad file decryption header: {e}") from None
         tag = None
         while True:
             chunk = fin.read(ENC_CHUNK)
@@ -481,6 +502,8 @@ class Decryptor:
 
     def run_one(self, fid, dry_run=False):
         lib = self.lib
+        if fid not in lib.file_keys:
+            return {"file_id": fid, "status": "failed", "error": "file key did not open"}
         try:
             md = lib.metadata(fid)
         except Exception as e:
@@ -507,7 +530,10 @@ class Decryptor:
 
     def _decrypt_with_retries(self, fid, md, tmps):
         src = os.path.join(self.objects, self.lib.objects[fid])
-        header = b64(self.lib.files[fid]["file_decryption_header"])
+        try:
+            header = b64(self.lib.files[fid]["file_decryption_header"])
+        except (ValueError, binascii.Error):
+            raise Failed("bad file decryption header in the database") from None
         main = os.path.join(self.partial, str(fid))
         for attempt in range(READ_TRIES):
             try:
@@ -550,13 +576,16 @@ class Decryptor:
                 t = zip_tmp + "." + kind
                 tmps.append(t)
                 sha, blake = hashlib.sha256(), hashlib.blake2b(digest_size=64)
-                with z.open(info) as fin, open(t, "wb") as fout:
-                    for b in iter(lambda: fin.read(CHUNK), b""):
-                        sha.update(b)
-                        blake.update(b)
-                        fout.write(b)
-                    fout.flush()
-                    os.fsync(fout.fileno())
+                try:
+                    with z.open(info) as fin, open(t, "wb") as fout:
+                        for b in iter(lambda: fin.read(CHUNK), b""):
+                            sha.update(b)
+                            blake.update(b)
+                            fout.write(b)
+                        fout.flush()
+                        os.fsync(fout.fileno())
+                except (zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError, EOFError) as e:
+                    raise Failed(f"live photo zip unreadable ({kind}): {e.__class__.__name__}: {e}") from None
                 parts.append((t, sha.hexdigest(), ext))
                 blakes.append(blake.digest())
         # Ente stores imageHash and videoHash, and hash = imageHash:videoHash
@@ -601,7 +630,10 @@ class Decryptor:
         for d in {os.path.dirname(dst) for _, dst in moves}:
             fsync_dir(d)
         sha = {rel: parts[i % n][1] for i, rel in enumerate(paths)}
-        return {"file_id": fid, "status": "ok", "paths": paths, "live": live, "sha256": sha, **checks}
+        entry = {"file_id": fid, "status": "ok", "paths": paths, "live": live, "sha256": sha, **checks}
+        if md["warnings"]:
+            entry["warnings"] = md["warnings"]
+        return entry
 
 
 # ------------------------------------------------------------------ commands
@@ -652,7 +684,7 @@ def cmd_run(args):
     dec = Decryptor(lib, objects, args.out, state, names)
     if not args.dry_run:
         dec.clear_partial()
-    ok = failed = 0
+    ok = failed = warned = 0
     for n, fid in enumerate(batch, 1):
         r = dec.run_one(fid, dry_run=args.dry_run)
         if args.dry_run:
@@ -661,6 +693,7 @@ def cmd_run(args):
         state.append(r)
         if r["status"] == "ok":
             ok += 1
+            warned += bool(r.get("warnings"))
             log(f"[{n}/{len(batch)}] {fid} -> {r['paths'][0]}" + (f" (+{len(r['paths']) - 1})" if len(r["paths"]) > 1 else ""))
         else:
             failed += 1
@@ -672,7 +705,8 @@ def cmd_run(args):
     except OSError:
         pass
     left = len(order) - ok
-    log(f"this run: {ok} decrypted, {failed} failed; {left} left" + (" (run again)" if left else ""))
+    log(f"this run: {ok} decrypted ({warned} with warnings, see status), {failed} failed; {left} left"
+        + (" (run again)" if left else ""))
     return 1 if failed else 0
 
 
@@ -696,6 +730,13 @@ def cmd_status(args):
         print(f"  failed {e['file_id']}: {e.get('error')}")
     if len(failed) > 20:
         print(f"  ... and {len(failed) - 20} more")
+    warned = [e for e in last if e["status"] == "ok" and e.get("warnings")]
+    if warned:
+        print(f"done with warnings: {len(warned)}")
+        for e in warned[:20]:
+            print(f"  {e['file_id']} {e['paths'][0]}: {'; '.join(e['warnings'])}")
+        if len(warned) > 20:
+            print(f"  ... and {len(warned) - 20} more")
     return 0
 
 
