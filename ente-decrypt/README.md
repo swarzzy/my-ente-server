@@ -51,7 +51,8 @@ OUT/state.jsonl           the log: one line per file
 
 - Names and dates are the ones shown in Ente, edits included. Each file's modification time is the photo's date.
 - Two files with one name in an album: `name.jpg`, `name (1).jpg`. Two albums with one name: the newer one gets `Name (<id>)`.
-- A live photo becomes `NAME.<image ext>` and `NAME.<video ext>` side by side.
+- A live photo becomes `NAME.<image ext>` and `NAME.<video ext>` side by side (tested with one the web app paired at upload:
+  the app pairs an image and a video only when both carry creation dates within 24 h).
 - Videos stream in 4 MB chunks like photos: their size does not matter.
 - Every file is checked against the hash the uploading app stored; a file that does not match fails.
 

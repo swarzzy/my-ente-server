@@ -221,7 +221,7 @@ class TestDecrypt(Base):
         self.assertEqual(read(f"{o}/Family/IMG_9.MOV"), mov)
         self.assertEqual(read(f"{o}/Family/better.jpg"), b"renamed")
         self.assertEqual(os.path.getmtime(f"{o}/Family/better.jpg"), 1_400_000_000)
-        self.assertFalse(os.path.exists(f"{o}/.partial") and os.listdir(f"{o}/.partial"))
+        self.assertFalse(os.path.exists(f"{o}/.partial"))
         entries = {e["file_id"]: e for e in self.log() if e.get("status") == "ok"}
         self.assertEqual(set(entries), {f1, f2, f3, f4, f5})
         self.assertEqual(entries[f1]["ente_hash"], "match")
@@ -333,7 +333,7 @@ class TestDecrypt(Base):
             f.write(b"leftover")
         self.run_ok()
         self.assertEqual(os.listdir(f"{self.out}/A"), ["p.jpg"])  # no "p (1).jpg"
-        self.assertEqual(os.listdir(f"{self.out}/.partial"), [])
+        self.assertFalse(os.path.exists(f"{self.out}/.partial"))  # leftovers cleared, the empty folder removed
 
     def test_deleted_things_are_skipped(self):
         a = self.bk.album(1, self.master, "A")

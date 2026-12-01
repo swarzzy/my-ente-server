@@ -667,6 +667,10 @@ def cmd_run(args):
             log(f"[{n}/{len(batch)}] {fid} FAILED: {r['error']}")
     if args.dry_run:
         return 0
+    try:
+        os.rmdir(dec.partial)  # empty after a clean run; a crash's leftovers are cleared by the next run
+    except OSError:
+        pass
     left = len(order) - ok
     log(f"this run: {ok} decrypted, {failed} failed; {left} left" + (" (run again)" if left else ""))
     return 1 if failed else 0
