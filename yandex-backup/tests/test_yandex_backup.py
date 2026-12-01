@@ -80,6 +80,27 @@ class Base(unittest.TestCase):
         with open(os.path.join(self.work, yb.MANIFEST)) as f:
             return json.load(f)
 
+    def fake_tool(self, name, script):
+        """A wrapper earlier in PATH: SCRIPT (sh) runs first, then the real tool unless it exits."""
+        fake = os.path.join(self.tmp, "bin")
+        os.makedirs(fake, exist_ok=True)
+        real = shutil.which(name)
+        with open(os.path.join(fake, name), "w") as f:
+            f.write(f'#!/bin/sh\n{script}\nexec {real} "$@"\n')
+        os.chmod(os.path.join(fake, name), 0o755)
+        os.environ["PATH"] = fake + os.pathsep + self.env["PATH"]
+
+    def replace_file(self, fid, album, data, title, **kw):
+        """Rewrite file FID's rows (same ID), e.g. to edit its name or drop its object."""
+        for t in ("files", "object_keys", "collection_files"):
+            self.bk.rows[t] = [r for r in self.bk.rows[t] if r["file_id"] != fid]
+        nxt, self.bk.next_file = self.bk.next_file, fid
+        self.bk.file(1, [album], data, title, **kw)
+        self.bk.next_file = nxt
+        obj = os.path.join(self.bk.root, "objects", f"1/obj-{fid}")
+        if kw.get("store_object") is False and os.path.exists(obj):
+            os.unlink(obj)
+
     def drop(self, fid):
         """The file leaves every album (deleted in Ente)."""
         for r in self.bk.rows["collection_files"]:
@@ -157,8 +178,12 @@ class TestBackup(Base):
         a = self.bk.album(1, self.master, "A")
         for i in range(3):
             self.bk.file(1, [a], os.urandom(700 * 1024), f"big{i}.jpg")
+        self.bk.file(1, [a], os.urandom(2500 * 1024), "huge.mp4")  # bigger than a chunk: a chunk of its own
+        self.bk.file(1, [a], b"small", "after.jpg")
         self.backup("--chunk-mb", "1")
-        self.assertEqual(len(self.archives()), 3)
+        self.assertEqual([len(c["files"]) for c in self.manifest()["chunks"]], [1, 1, 1, 1, 1])
+        self.assertEqual(len(self.archives()), 5)
+        self.assertEqual(len(self.restore()[0]), 5)
 
     def test_deleted_and_renamed_files_rebuild_only_their_chunk(self):
         a = self.bk.album(1, self.master, "A")
@@ -291,6 +316,106 @@ class TestBackup(Base):
         del os.environ["ARCHIVE_PASSWORD"]
         self.bk.album(1, self.master, "A")
         self.backup(rc=2)
+
+
+class TestSafety(Base):
+    def test_failures_never_replace_a_good_archive(self):
+        a = self.bk.album(1, self.master, "A")
+        ids = [self.bk.file(1, [a], f"photo {i}".encode(), f"p{i}.jpg") for i in range(3)]
+        self.backup()
+        before = self.stamps()
+        # the chunk changes (a rename) while another file's object cannot be read this time
+        self.replace_file(ids[0], a, b"photo 0", "p0.jpg", edited={"editedName": "zero.jpg"})
+        self.replace_file(ids[1], a, b"photo 1", "p1.jpg", store_object=False)
+        _, err = self.backup(rc=1)
+        self.assertIn("the archive on the remote is kept as it was", err)
+        self.assertEqual(self.stamps(), before)
+        self.assertEqual(sorted(self.restore()[0]), ["A/p0.jpg", "A/p1.jpg", "A/p2.jpg"])
+        # the object is back: now the chunk is rebuilt, rename included
+        self.replace_file(ids[1], a, b"photo 1", "p1.jpg")
+        self.backup()
+        self.assertEqual(sorted(self.restore()[0]), ["A/p1.jpg", "A/p2.jpg", "A/zero.jpg"])
+        self.assertEqual(self.manifest()["chunks"][0]["failed"], [])
+
+    def test_an_unreachable_remote_is_not_an_empty_one(self):
+        a = self.bk.album(1, self.master, "A")
+        for i in range(4):
+            self.bk.file(1, [a], f"photo {i}".encode(), f"p{i}.jpg")
+        self.backup("--chunk-files", "2")
+        before = self.stamps()
+        manifest = read(os.path.join(self.remote, yb.MANIFEST))
+        shutil.rmtree(self.work)
+        self.fake_tool("rclone", '[ "$1" = lsf ] && { echo "couldn\'t connect" >&2; exit 1; }')
+        _, err = self.backup("--chunk-files", "2", rc=2)
+        self.assertIn("rclone lsf", err)
+        self.assertEqual(self.stamps(), before)
+        self.assertEqual(read(os.path.join(self.remote, yb.MANIFEST)), manifest)
+
+    def test_archives_without_a_manifest_are_not_overwritten(self):
+        a = self.bk.album(1, self.master, "A")
+        for i in range(4):
+            self.bk.file(1, [a], f"photo {i}".encode(), f"p{i}.jpg")
+        self.backup("--chunk-files", "2")
+        before = self.stamps()
+        shutil.rmtree(self.work)
+        os.unlink(os.path.join(self.remote, yb.MANIFEST))
+        _, err = self.backup("--chunk-files", "2", rc=2)
+        self.assertIn("--force-new", err)
+        self.assertEqual(self.stamps(), before)
+        self.backup("--chunk-files", "2", "--force-new")
+        self.assertEqual(len(self.restore()[0]), 4)
+
+    def test_membership_reaches_the_remote_before_any_archive(self):
+        a = self.bk.album(1, self.master, "A")
+        ids = [self.bk.file(1, [a], f"photo {i}".encode(), f"p{i}.jpg") for i in range(4)]
+        self.fake_tool("rclone", 'case "$3" in *.7z.partial) exit 5;; esac')
+        self.backup("--chunk-files", "2", rc=2)
+        self.assertEqual(self.archives(), [])
+        with open(os.path.join(self.remote, yb.MANIFEST)) as f:
+            self.assertEqual([c["files"] for c in json.load(f)["chunks"]], [ids[:2], ids[2:]])
+
+    def test_7z_errors_do_not_name_files(self):
+        a = self.bk.album(1, self.master, "Secret album")
+        self.bk.file(1, [a], b"x", "private-name.jpg")
+        fake = os.path.join(self.tmp, "fake7z")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\necho "ERROR: ./Secret album/private-name.jpg: No space left on device" >&2\nexit 2\n')
+        os.chmod(fake, 0o755)
+        _, err = self.backup("--7z", fake, rc=2)
+        self.assertIn("7z a failed (exit 2: disk full)", err)
+        self.assertNotIn("private-name", err)
+        self.assertNotIn("Secret", err)
+        self.assertEqual(os.listdir(os.path.join(self.work, "build")) if os.path.exists(os.path.join(self.work, "build"))
+                         else [], [])
+
+    def test_not_enough_disk_stops_before_decrypting(self):
+        a = self.bk.album(1, self.master, "A")
+        self.bk.file(1, [a], b"x" * 1000, "x.jpg")
+        real = shutil.disk_usage
+        yb.shutil.disk_usage = lambda p: real(p)._replace(free=10 * yb.MB)
+        try:
+            _, err = self.backup(rc=2)
+        finally:
+            yb.shutil.disk_usage = real
+        self.assertIn("MB free", err)
+        self.assertEqual(self.archives(), [])
+
+    def test_work_folder_is_private(self):
+        a = self.bk.album(1, self.master, "A")
+        self.bk.file(1, [a], b"x", "x.jpg")
+        self.backup()
+        self.assertEqual(os.stat(self.work).st_mode & 0o777, 0o700)
+
+    def test_damaged_row_fails_only_its_file(self):
+        a = self.bk.album(1, self.master, "A")
+        self.bk.file(1, [a], b"good", "good.jpg")
+        bad = self.bk.file(1, [a], b"bad", "bad.jpg")
+        for r in self.bk.rows["files"]:
+            if r["file_id"] == bad:
+                r["file_decryption_header"] = "!!not base64!!"
+        _, err = self.backup(rc=1)
+        self.assertIn(f"file {bad} FAILED", err)
+        self.assertEqual(self.restore()[0], {"A/good.jpg": b"good"})
 
 
 if __name__ == "__main__":

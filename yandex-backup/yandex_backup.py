@@ -21,7 +21,8 @@ the next upload of that chunk; a chunk whose files are all gone is deleted from 
 
 Only WORK/chunks.json (file IDs and fingerprints, no names) is kept between runs; a copy goes to REMOTE/chunks.json after
 every chunk, and a run with no local copy starts from the remote one. Disk use is one chunk at a time: the decrypted files
-plus the archive (about twice --chunk-mb), freed before the next chunk.
+plus the archive (about twice --chunk-mb), freed before the next chunk. A chunk already on the remote is never replaced
+while one of its files fails to decrypt.
 
 The archive password comes from ARCHIVE_PASSWORD or --key-file (its first line); it goes to 7z on stdin, never on a command
 line or in a log. Needs Python 3.8+, PyNaCl, 7z (7zip or p7zip-full) and rclone, and ente-decrypt/ next to this folder.
@@ -32,6 +33,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -113,6 +115,11 @@ def fingerprint(fids, plan):
     return hashlib.sha256(data.encode()).hexdigest(), len(present)
 
 
+def chunk_bytes(chunk, plan, sizes):
+    """About how big the chunk's archive gets: each file once per album it is in."""
+    return sum(sizes.get(fid, 0) * max(1, len(plan[fid].get("outs", []))) for fid in chunk["files"] if fid in plan)
+
+
 def object_sizes(lib, objects):
     """Encrypted object size per file (about the decrypted size), from object_keys, else from the mounted object."""
     sizes = {}
@@ -158,7 +165,7 @@ class Manifest:
         ed.fsync_dir(os.path.dirname(self.path))
 
 
-def assign(manifest, plan, sizes, chunk_files, chunk_bytes):
+def assign(manifest, plan, sizes, chunk_files, max_bytes):
     """Put files that are in no chunk yet into chunks, by file ID: top up the last chunk while it has room, then open new
     ones. Returns the numbers of the chunks that got files. A file bigger than a whole chunk gets a chunk of its own."""
     new = sorted(set(plan) - manifest.assigned())
@@ -168,14 +175,13 @@ def assign(manifest, plan, sizes, chunk_files, chunk_bytes):
     chunks = manifest.chunks
 
     def weight(fid):
-        e = plan[fid]
-        return sizes.get(fid, 0) * max(1, len(e.get("outs", [])))
+        return sizes.get(fid, 0) * max(1, len(plan[fid].get("outs", [])))
 
     cur = chunks[-1] if chunks else None
-    cur_bytes = sum(weight(f) for f in cur["files"] if f in plan) if cur else 0
+    cur_bytes = chunk_bytes(cur, plan, sizes) if cur else 0
     for fid in new:
         w = weight(fid)
-        if cur is None or len(cur["files"]) >= chunk_files or (cur["files"] and cur_bytes + w > chunk_bytes):
+        if cur is None or len(cur["files"]) >= chunk_files or (cur["files"] and cur_bytes + w > max_bytes):
             cur = {"n": (chunks[-1]["n"] + 1) if chunks else 1, "files": [], "uploaded": None, "failed": [],
                    "bytes": 0, "at": None}
             chunks.append(cur)
@@ -207,12 +213,25 @@ class Tools:
                                + (p.stderr.strip() or p.stdout.strip())[-2000:])
         return p
 
+    def _7z(self, cmd, cwd=None):
+        """7z's own output can name the decrypted files (album and photo titles): only its exit code is reported."""
+        p = subprocess.run(cmd, input=self.password + "\n", cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True)
+        if p.returncode:
+            out = (p.stdout + p.stderr).lower()
+            why = {1: "warning", 2: "fatal error", 7: "command line error", 8: "not enough memory",
+                   255: "stopped"}.get(p.returncode, "error")
+            if "no space left" in out:
+                why = "disk full"
+            elif "wrong password" in out:
+                why = "wrong password"
+            raise RuntimeError(f"7z {cmd[1]} failed (exit {p.returncode}: {why})")
+
     def pack(self, src_dir, archive):
         # -mx=0: photos and videos do not compress; -mhe=on: names are encrypted too
-        self._run([self.sevenzip, "a", "-t7z", "-mx=0", "-mhe=on", "-p", "-bso0", "-bsp0", "-y", archive, "."],
-                  stdin=self.password + "\n", cwd=src_dir)
+        self._7z([self.sevenzip, "a", "-t7z", "-mx=0", "-mhe=on", "-p", "-bso0", "-bsp0", "-y", archive, "."], cwd=src_dir)
         # 'a -p' asks for the password; 't' asks without -p (there, a bare -p would mean an empty password)
-        self._run([self.sevenzip, "t", "-bso0", "-bsp0", archive], stdin=self.password + "\n")
+        self._7z([self.sevenzip, "t", "-bso0", "-bsp0", archive])
 
     def upload(self, local, name):
         """Upload under a temporary name, then rename it into place, so an interrupted upload never replaces a good one."""
@@ -220,9 +239,18 @@ class Tools:
         self._run(["rclone", "copyto", local, tmp])
         self._run(["rclone", "moveto", tmp, self.remote_path(name)])
 
+    def listing(self):
+        """The file names in the remote folder; an empty set if the folder does not exist (rclone exit 3). Any other
+        failure (network, token) stops the run: it must never look like an empty remote."""
+        p = self._run(["rclone", "lsf", "--files-only", self.remote], check=False)
+        if p.returncode == 3:
+            return set()
+        if p.returncode:
+            raise RuntimeError(f"rclone lsf {self.remote} failed (exit {p.returncode}): {p.stderr.strip()[-2000:]}")
+        return {n for n in p.stdout.splitlines() if n}
+
     def exists(self, name):
-        p = self._run(["rclone", "lsf", self.remote_path(name)], check=False)
-        return p.returncode == 0 and bool(p.stdout.strip())
+        return name in self.listing()
 
     def delete(self, name):
         """Delete NAME if the remote has it (a run that stopped after deleting it, before recording that, comes back)."""
@@ -230,11 +258,7 @@ class Tools:
             self._run(["rclone", "deletefile", self.remote_path(name)])
 
     def fetch(self, name, local):
-        """True if the remote has NAME (now copied to LOCAL)."""
-        if not self.exists(name):
-            return False
         self._run(["rclone", "copyto", self.remote_path(name), local])
-        return True
 
 
 # ------------------------------------------------------------------ building a chunk
@@ -276,6 +300,8 @@ def build_chunk(lib, objects, plan, chunk, root):
                     written += 1
         except ed.Failed as err:
             failed.append((fid, str(err)))
+        except Exception as err:  # anything else about one file (a damaged row) fails that file only
+            failed.append((fid, f"{err.__class__.__name__}: {err}"))
         finally:
             for t in tmps:
                 if os.path.exists(t):
@@ -299,6 +325,15 @@ def get_archive_password(args):
     return pw
 
 
+def on_sigterm(signum, frame):
+    raise SystemExit(f"stopped by signal {signum}")  # so that the cleanup in 'finally' runs: no plaintext stays behind
+
+
+def private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
 def lock(work):
     f = open(os.path.join(work, ".lock"), "w")
     try:
@@ -314,17 +349,24 @@ def cmd_run(args):
             sys.exit(f"{tool} is not installed")
     archive_pw = None if args.dry_run else get_archive_password(args)
     objects, db_path = ed.paths_from(args)
-    os.makedirs(args.work, exist_ok=True)
+    private_dir(args.work)
     args.lock = lock(args.work)  # held until the process exits
+    signal.signal(signal.SIGTERM, on_sigterm)
+    signal.signal(signal.SIGHUP, on_sigterm)
     tools = Tools(args.remote, archive_pw, args.sevenzip)
 
     manifest = Manifest(args.work)
     if manifest.data is None:
-        tmp = manifest.path + ".remote"
-        if tools.fetch(MANIFEST, tmp):
+        remote = tools.listing()
+        if MANIFEST in remote:
+            tmp = manifest.path + ".remote"
+            tools.fetch(MANIFEST, tmp)
             log(f"no local {MANIFEST}: continuing from the remote copy")
             os.replace(tmp, manifest.path)
             manifest = Manifest(args.work)
+        elif any(n.startswith("chunk-") for n in remote) and not args.force_new:
+            sys.exit(f"{args.remote} holds chunk archives but no {MANIFEST}: starting afresh would overwrite them with "
+                     "other files. Use an empty folder, or --force-new to start over there anyway")
 
     lib = ed.Library(ed.load_db(db_path), ed.get_password(), args.user_id)
     if manifest.data is None:
@@ -351,10 +393,14 @@ def cmd_run(args):
             print(f"{chunk_name(c['n'])}\t{what}\t{present} files")
         return 0
     if touched:
-        manifest.save()  # membership is fixed from here on, even if this run stops
+        # membership is fixed from here on, even if this run stops; the remote copy first gets it too, so a lost WORK
+        # never re-assigns files that an archive already holds
+        manifest.save()
+        tools.upload(manifest.path, MANIFEST)
 
     build = os.path.join(args.work, "build")
     shutil.rmtree(build, ignore_errors=True)  # leftovers of an interrupted run
+    private_dir(build)
     todo = stale[:args.max_chunks] if args.max_chunks else stale
     had_failures = False
     for i, (c, fp, present) in enumerate(todo, 1):
@@ -366,29 +412,35 @@ def cmd_run(args):
             c.update(uploaded=fp, failed=[], bytes=0, at=now())
             log(f"[{i}/{len(todo)}] {name}: all its files are gone from Ente; deleted from the remote")
         else:
+            need = 2 * chunk_bytes(c, plan, sizes) + 100 * MB  # the decrypted files and the archive
+            free = shutil.disk_usage(build).free
+            if free < need:
+                raise RuntimeError(f"{name} needs about {need // MB} MB in {build}, {free // MB} MB free")
             root = os.path.join(build, name)
-            os.makedirs(build, exist_ok=True)
-            written, failed = build_chunk(lib, objects, plan, c, root)
-            for fid, err in failed:
-                log(f"  file {fid} FAILED: {err}")
-            if not written:
-                shutil.rmtree(root, ignore_errors=True)
-                c["failed"] = [fid for fid, _ in failed]
-                manifest.save()
-                had_failures = True
-                log(f"[{i}/{len(todo)}] {name}: nothing could be decrypted; not uploaded (retried next run)")
-                continue
             local = os.path.join(build, archive)
             try:
+                written, failed = build_chunk(lib, objects, plan, c, root)
+                for fid, err in failed:
+                    log(f"  file {fid} FAILED: {err}")
+                if failed and (c["uploaded"] is not None or not written):
+                    # never replace a good archive with one that lacks files only because they failed this time
+                    c["failed"] = [fid for fid, _ in failed]
+                    manifest.save()
+                    had_failures = True
+                    log(f"[{i}/{len(todo)}] {name}: {len(failed)} files failed; "
+                        + ("the archive on the remote is kept as it was" if c["uploaded"] is not None
+                           else "nothing uploaded") + " (retried next run)")
+                    continue
                 tools.pack(root, local)
                 shutil.rmtree(root)
                 size = os.path.getsize(local)
                 tools.upload(local, archive)
             finally:
                 shutil.rmtree(root, ignore_errors=True)
+                shutil.rmtree(root + ".partial", ignore_errors=True)
                 if os.path.exists(local):
                     os.unlink(local)
-            # with failures, the chunk is uploaded (the rest is safe) but stays due, so the next run retries it
+            # a first upload with failures still goes up (the rest is safe) but stays due, so the next run retries it
             c.update(uploaded=fp, failed=[fid for fid, _ in failed], bytes=size, at=now())
             had_failures = had_failures or bool(failed)
             log(f"[{i}/{len(todo)}] {name}: {written} files, {size / MB:.1f} MB, uploaded in {time.time() - t0:.0f} s"
@@ -432,11 +484,14 @@ def main(argv=None):
     p.add_argument("--db", help="the database export or dump, or a folder of them (default BACKUP/config)")
     p.add_argument("--user-id", type=int, help="only try this account (default: the one the password opens)")
     p.add_argument("--chunk-files", type=int, default=1000, help="at most this many files per chunk (default 1000)")
-    p.add_argument("--chunk-mb", type=int, default=1000, help="close a chunk at about this size (default 1000 MB)")
+    p.add_argument("--chunk-mb", type=int, default=5120,
+                   help="close a chunk at about this size (default 5120 MB = 5 GB); a bigger file gets a chunk of its own")
     p.add_argument("--max-chunks", type=int, default=0, help="upload at most this many chunks this run (default: all)")
     p.add_argument("--key-file", help="file whose first line is the archive password (default: $ARCHIVE_PASSWORD)")
     p.add_argument("--7z", dest="sevenzip", default="7z", help="the 7z binary (default 7z; 7zz works too)")
     p.add_argument("--dry-run", action="store_true", help="list the chunks that would be uploaded; change nothing")
+    p.add_argument("--force-new", action="store_true",
+                   help="start a new chunks.json although the remote holds chunk archives (they get overwritten)")
     p = sub.add_parser("status", help="what the manifest says is on the remote")
     p.add_argument("--work", required=True)
     args = ap.parse_args(argv)

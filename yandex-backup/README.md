@@ -23,11 +23,15 @@ python3 yandex_backup.py status --work /var/lib/ente-yandex
 
 Run it after an Ente backup has finished, so the database export and the objects match (a file whose object is not in the
 backup yet fails for this run and is retried by the next). Exit status 0: all up to date; 1: some files failed (the rest is
-uploaded); 2: 7z or rclone failed (run again: it carries on).
+uploaded); 2: 7z or rclone failed, or not enough disk (run again: it carries on).
+
+A file that fails never costs a good copy: a chunk already on the remote is not replaced while any of its files fails (the
+old archive stays, and the next run tries again); only a chunk's first upload goes up without its failed files.
+7z errors are reported by exit code only, since its own messages name the photos.
 
 ## How chunks stay put
 
-- Files are put into chunks by file ID, `--chunk-files` (1000) and `--chunk-mb` (1000 MB) at most. Once a file is in a
+- Files are put into chunks by file ID, `--chunk-files` (1000) and `--chunk-mb` (5120 MB = 5 GB) at most. Once a file is in a
   chunk it stays in it. New files top up the last chunk while it has room, then open new ones, so a run after a few new
   photos uploads one small-ish archive, not everything.
 - A chunk is uploaded again only when what it should hold changed: a file was deleted in Ente or left all its albums, a
@@ -42,19 +46,22 @@ uploaded); 2: 7z or rclone failed (run again: it carries on).
 
 `WORK/chunks.json` holds each chunk's file IDs and a fingerprint of what was uploaded, no names. A copy goes to
 `REMOTE/chunks.json` after every chunk; a run that finds no local copy (a new machine, a lost disk) starts from the remote
-one instead of uploading everything again.
+one instead of uploading everything again. New chunk memberships reach the remote copy before any archive does. If the
+remote cannot be listed (network, token), the run stops; if it holds `chunk-*.7z` but no `chunks.json`, the run refuses to
+start over there unless given `--force-new`.
 
 Each chunk is decrypted into `WORK/build/`, packed, tested with `7z t`, uploaded as `chunk-NNNNNN.7z.partial` and renamed
 into place (an interrupted upload never replaces a good archive), then deleted locally. So `WORK` needs room for about two
 chunks (`2 × --chunk-mb`); a file in several albums is stored once per album in the archive. An interrupted run is safe to
-start again: what was recorded was uploaded.
+start again: what was recorded was uploaded. Before each chunk the run checks there is room for it, `WORK` is private (0700),
+and a SIGTERM or SIGHUP still deletes the decrypted files before it exits.
 
 The archive password goes to 7z on stdin, never on a command line, in a log or in `chunks.json`. Lose it and the archives
 cannot be opened: keep it with the other recovery secrets.
 
 Yandex Disk keeps deleted and replaced files in its Trash, which counts against the quota: empty it now and then, or set
-`hard_delete = true` on the rclone remote. Check the largest file your Yandex plan accepts; a single file bigger than
-`--chunk-mb` gets a chunk of its own.
+`hard_delete = true` on the rclone remote. A single file bigger than `--chunk-mb` (a long video) gets a chunk of its own, as big as
+it is; check that your Yandex plan accepts files that large.
 
 ## Restoring
 
