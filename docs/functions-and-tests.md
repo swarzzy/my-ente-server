@@ -55,6 +55,8 @@ The backup never deletes anything in the backup bucket; old photos and dumps are
 | Function | What it does | What to test |
 | --- | --- | --- |
 | Nightly backup (`ente-backup.sh`, 03:00) | Dumps Postgres (checked readable, written atomically), keeps 7 days of dumps locally with `museum.yaml`, compose files and image pins. | Empty or unreadable dump stops the run; old local dumps pruned after 7 days. |
+| Table export for ente-decrypt | Next to each dump, a plain-SQL export (`ente_tables-<date>.sql.gz`) of `key_attributes`, `collections`, `collection_files`, `files`, `object_keys`, in the encrypted config. | A missing table stops the run; both config copies hold it; `restore` does not fetch it. |
+| Offline decrypt (`ente-decrypt/ente_decrypt.py`) | Decrypts every file of one account from the backup (objects + table export or dump) into `out/<Album>/<name>`, in batches, with an append-only log; never redoes a finished file. | Photos, multi-chunk videos, live photos; a file in two albums; edited names/dates; resume after a crash; missing or damaged object fails only that file; wrong password; `verify`. |
 | Copy to the backup bucket | Copies the encrypted config (`backup-crypt:`) and every photo object (`<bucket>/objects`). Copy only. | Photos deleted from the photo bucket, and dumps gone from the server, stay in the backup. |
 | Config copy in the photo bucket | Syncs the same encrypted config into the photo bucket (`ente-backup-config/`, the last 7 dumps). | Follows the server's dumps; excluded from the photo copy. |
 | Stamps and heartbeat | Each successful part leaves a stamp for `check`; a fully good run pings `HC_URL`. | A failed part leaves no stamp and exits 1; a failed ping does not fail the backup. |

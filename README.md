@@ -22,6 +22,7 @@ ente-server/            the deployable folder: copy it whole to the server (e.g.
   tests/                test suites; run_all.sh runs them
 opsbot/                 the Telegram bot and notifications (Ente's alerts and commands use it): opsbot.sh, opsbot.py, README.md
 drive-backup/           nightly backup of a drive bucket to B2, with a guard against mass changes (an opsbot plugin)
+ente-decrypt/           decrypts the whole photo library from a backup, offline (no server, Postgres or Docker): ente_decrypt.py, README.md
 docs/
   functions-and-tests.md   one-page overview: every function and what must be tested
   handoff-brief.md         current state, open items and ground rules for whoever takes over

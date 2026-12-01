@@ -53,6 +53,7 @@ echo 'services: {}' >"$T/ente/compose.yaml"; echo 'services: {}' >"$T/ente/compo
 cat >"$T/bin/docker" <<'X'
 #!/bin/bash
 case "$*" in
+  *pg_dump*--data-only*) for t in ${FAKE_TABLES-key_attributes collections collection_files files object_keys}; do printf 'COPY public.%s (x) FROM stdin;\n\\.\n' "$t"; done ;;
   *pg_dump*) echo "PGDMP fake dump ${FAKE_DUMP:-1}" ;;
   *pg_restore*) cat >/dev/null ;;
   *) echo "unexpected docker $*" >&2; exit 1 ;;
