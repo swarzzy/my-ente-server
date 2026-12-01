@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ente-backup.sh - one backup run of an Ente server set up by ente-setup.sh. Standalone: it needs only bash, docker compose,
 # rclone (with the remotes backup-setup made) and its config, not ente-setup.sh.
-#   1. dumps Postgres (verified, atomic) and keeps 7 days of dumps next to museum.yaml, compose*.yaml and image-pins;
+#   1. dumps Postgres (verified, atomic) and keeps 7 days of dumps next to museum.yaml, compose*.yaml and image-pins; next
+#      to each dump a plain-SQL export of the five tables ente-decrypt/ needs (ente_tables-DATE.sql.gz);
 #   2. copies them, encrypted, to the backup bucket (backup-crypt:) and copies the photo bucket to <backup bucket>/objects.
 #      It never deletes anything in the backup bucket: deleted photos and old dumps stay there until you clean up by hand;
 #   3. syncs the same encrypted config into the photo bucket (photo-crypt:; the last 7 days of dumps), so either bucket
@@ -34,7 +35,17 @@ docker compose exec -T postgres pg_dump -U pguser -d ente_db -Fc > "$dump.tmp"
 [[ -s "$dump.tmp" ]] || { echo "ERROR: empty database dump" >&2; rm -f "$dump.tmp"; exit 1; }
 docker compose exec -T postgres pg_restore -l < "$dump.tmp" > /dev/null || { echo "ERROR: dump unreadable" >&2; rm -f "$dump.tmp"; exit 1; }
 mv "$dump.tmp" "$dump"
-find "$DUMPS" -name 'ente_db-*.dump' -mtime +6 -delete
+# a plain-SQL export of the tables an offline decrypt needs (ente-decrypt/ reads it with no Postgres, no pg_restore). Only
+# keys and metadata encrypted by the apps, but it lets anyone guess the password offline: it stays in the encrypted config/.
+tables="$DUMPS/ente_tables-$(date +%F).sql.gz"
+docker compose exec -T postgres pg_dump -U pguser -d ente_db --data-only -t key_attributes -t collections \
+  -t collection_files -t files -t object_keys | gzip > "$tables.tmp"
+have=$(gzip -dc "$tables.tmp" | grep -o '^COPY public\.[a-z_]* ' || true) # whole file read: no SIGPIPE under pipefail
+for t in key_attributes collections collection_files files object_keys; do
+  grep -qx "COPY public.$t " <<<"$have" || { echo "ERROR: table export lacks $t" >&2; rm -f "$tables.tmp"; exit 1; }
+done
+mv "$tables.tmp" "$tables"
+find "$DUMPS" \( -name 'ente_db-*.dump' -o -name 'ente_tables-*.sql.gz' \) -mtime +6 -delete
 cp museum.yaml compose.yaml compose.override.yaml "$DUMPS/"
 [[ ! -f image-pins ]] || cp image-pins "$DUMPS/"
 

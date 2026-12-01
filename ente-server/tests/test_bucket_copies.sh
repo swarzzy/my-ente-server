@@ -38,10 +38,16 @@ check "photos are copied to the backup bucket" '[[ $(cat "$T/b2/bk/objects/15805
 check "the config copy is in the photo bucket" '[[ -d $T/s3/photo/ente-backup-config/config ]]'
 check "the config copy is NOT copied into the backup's objects/" '[[ ! -e $T/b2/bk/objects/ente-backup-config ]]' "$(find "$T/b2/bk/objects" | head)"
 check "the copy's names are encrypted (no plaintext museum.yaml or dump name)" \
-  '! find "$T/s3/photo/ente-backup-config" | grep -E "museum|ente_db|compose" >/dev/null'
+  '! find "$T/s3/photo/ente-backup-config" | grep -E "museum|ente_db|ente_tables|compose" >/dev/null'
 check "the copy's contents are encrypted" '! grep -r "KEY-ONE" "$T/s3/photo/ente-backup-config" >/dev/null'
 check "the copy decrypts: museum.yaml equals the live one" 'rclone cat photo-crypt:museum.yaml 2>/dev/null | cmp -s - "$T/ente/museum.yaml"'
 check "the copy holds today's dump" 'rclone lsf photo-crypt: 2>/dev/null | grep -x "ente_db-$(date +%F).dump" >/dev/null'
+check "both config copies hold today's table export for ente-decrypt (plain SQL, gzipped)" \
+  't=ente_tables-$(date +%F).sql.gz; rclone cat "backup-crypt:$t" 2>/dev/null | gzip -dc | grep -q "^COPY public.object_keys " &&
+   rclone cat "photo-crypt:$t" 2>/dev/null | gzip -dc | grep -q "^COPY public.object_keys "'
+FAKE_TABLES="key_attributes collections files" run_backup; RC=$?
+check "a table export missing a table stops the backup and leaves no export" \
+  '((RC != 0)) && grep -q "ERROR: table export lacks collection_files" "$T/out" && [[ -z $(find "$T/dumps" -name "*.tmp") ]]' "$(tail -3 "$T/out")"
 check "the backup bucket's copy decrypts too" 'rclone cat backup-crypt:museum.yaml 2>/dev/null | cmp -s - "$T/ente/museum.yaml"'
 check "both stamps are written (s3, photo-config)" '[[ -s $T/state/last-ok-s3 && -s $T/state/last-ok-photo-config ]]'
 check "the backup does not measure the buckets (verify and /size do)" '[[ ! -e $T/state/usage ]]'

@@ -1248,7 +1248,7 @@ cmd_restore() {
   trap "rm -rf '$tmp'" EXIT
   log "fetching config backup"
   # only the newest dump: the backup bucket keeps every dump ever made
-  rclone copy "$src" "$tmp" --checkers 4 --filter "+ $newest" --filter '- ente_db-*.dump'
+  rclone copy "$src" "$tmp" --checkers 4 --filter "+ $newest" --filter '- ente_db-*.dump' --filter '- ente_tables-*'
   dump=$(find "$tmp" -maxdepth 1 -name 'ente_db-*.dump' | sort | tail -1)
   [[ -n $dump && -f $tmp/compose.yaml && -f $tmp/museum.yaml ]] || die "backup incomplete (wrong passphrase?): need ente_db-*.dump, compose.yaml, museum.yaml"
   install -d -m 700 "$DUMP_DIR"

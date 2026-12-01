@@ -42,6 +42,7 @@ JOBS=${JOBS:-4}
 quiet=(test_cli test_check test_alerts test_lockdown test_update test_proxy_config test_tg_bot_config test_quickstart unittest
   opsbot_unittest test_opsbot_cli)
 if command -v rclone >/dev/null; then quiet+=(test_backup_checks test_bucket_copies); fi
+if python3 -c 'import nacl' 2>/dev/null; then quiet+=(decrypt_unittest); fi
 for t in "${quiet[@]}"; do
   while (($(jobs -rp | wc -l) >= JOBS)); do wait -n; done
   ( t0=$SECONDS
@@ -49,12 +50,14 @@ for t in "${quiet[@]}"; do
       unittest) timeout 3600 python3 -m unittest discover -s tests ;;
       opsbot_unittest) cd ../opsbot && timeout 3600 python3 -m unittest discover -s tests ;;
       test_opsbot_cli) timeout 3600 bash ../opsbot/tests/test_opsbot_cli.sh ;;
+      decrypt_unittest) cd ../ente-decrypt && timeout 3600 python3 -m unittest discover -s tests ;;
       *) timeout 3600 bash "tests/$t.sh" ;;
     esac >"$OUT/$t.out" 2>&1
     echo "$? $((SECONDS - t0))" >"$OUT/$t.rc" ) &
 done
 wait
 for t in "${quiet[@]}"; do report "$t" $(cat "$OUT/$t.rc"); done
+python3 -c 'import nacl' 2>/dev/null || skip decrypt_unittest "needs PyNaCl (pip install pynacl)"
 command -v rclone >/dev/null || for t in test_backup_checks test_bucket_copies; do skip "$t" "needs rclone (run on the server)"; done
 if [[ $SERVER == yes ]]; then
   if [[ -e /etc/amnezia/amneziawg/awg0.conf ]]; then run test_vpn_config bash tests/test_vpn_config.sh; else skip test_vpn_config "VPN not installed"; fi
