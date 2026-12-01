@@ -60,8 +60,9 @@ OUT/state.jsonl           the log: one line per file
   `warnings` field; `status` lists those files.
 
 Each file is decrypted into `OUT/.partial`, checked, then moved into place, and only then logged `ok`. An interrupted run
-resumes where it stopped, and a file logged `ok` is never done again. A missing or damaged object, a damaged database row or a file key that does not open fails only that file: it is
-logged `failed` and retried after the new files on the next run. Exit status 1 if any file failed.
+resumes where it stopped, and a file logged `ok` is never done again. A missing or damaged object, a damaged database row
+or a file key that does not open fails only that file: it is logged `failed` and retried after the new files on the next
+run. Exit status 1 if any file failed.
 
 Not covered: albums other users shared with you, refreshing files whose name or date was edited after they were decrypted
 (decrypt into a new folder for that), and anything that writes back to Ente.
