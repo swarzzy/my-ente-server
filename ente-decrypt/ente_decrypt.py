@@ -209,11 +209,16 @@ def is_true(v):
     return v in ("t", "true", True)
 
 
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
+
+
 def safe_name(name, fallback):
     """A file or folder name that is valid everywhere: no slashes or control characters, not too long."""
     name = re.sub(r'[\x00-\x1f\x7f/\\<>:"|?*]', "_", name or "").strip().rstrip(". ")
     if name in ("", ".", ".."):
         name = fallback
+    if name.split(".")[0].upper() in WINDOWS_RESERVED:  # CON, NUL.jpg, ...: Windows cannot create these
+        name = "_" + name
     while len(name.encode("utf-8")) > 200:
         stem, ext = os.path.splitext(name)
         name = (stem[:-1] + ext) if len(stem) > 1 else name[:-1]
@@ -437,6 +442,14 @@ def fsync_dir(d):
         os.close(fd)
 
 
+def copy_synced(src, dst):
+    """Copy SRC to DST and flush it to disk through the writing handle (Windows refuses fsync on a read-only one)."""
+    with open(src, "rb") as fin, open(dst, "wb") as fout:
+        shutil.copyfileobj(fin, fout, CHUNK)
+        fout.flush()
+        os.fsync(fout.fileno())
+
+
 def tmp_of(path):
     return os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".tmp")
 
@@ -618,9 +631,7 @@ class Decryptor:
             dst = os.path.join(self.out, rel)
             t = tmp_of(dst)
             tmps.append(t)
-            shutil.copyfile(src, t)
-            with open(t, "rb") as f:
-                os.fsync(f.fileno())
+            copy_synced(src, t)
             moves.append((t, dst))
         moves += [(parts[i][0], os.path.join(self.out, paths[i])) for i in range(n)]
         for t, dst in moves:

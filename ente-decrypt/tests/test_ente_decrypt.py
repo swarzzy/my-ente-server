@@ -496,6 +496,39 @@ class TestDecrypt(Base):
         self.assertIn("done with warnings: 1", out)
         self.assertIn(f"{fid} A/orig.jpg: edited name", out)
 
+    def test_windows_fsync_rules(self):
+        """Windows' fsync fails with EBADF on a handle opened read-only; every fsync must use a writing handle."""
+        import errno
+        import fcntl
+        import stat
+        real = os.fsync
+
+        def windows_fsync(fd):  # directories: fsync_dir already tolerates any OSError
+            if not stat.S_ISDIR(os.fstat(fd).st_mode) and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+                raise OSError(errno.EBADF, "Bad file descriptor")
+            return real(fd)
+        a = self.bk.album(1, self.master, "A")
+        b = self.bk.album(1, self.master, "B")
+        self.bk.file(1, [a, b], b"in two albums", "x.jpg")  # the copy for the second album is what crashed
+        self.bk.live(1, [a, b], b"i", b"v", "L.HEIC")
+        self.bk.write()
+        os.fsync = windows_fsync
+        try:
+            self.run_ok()
+        finally:
+            os.fsync = real
+        self.assertEqual(read(self.out + "/B/x.jpg"), b"in two albums")
+        self.assertEqual(read(self.out + "/B/L.MOV"), b"v")
+
+    def test_windows_reserved_names(self):
+        a = self.bk.album(1, self.master, "nul")
+        self.bk.file(1, [a], b"c", "CON.jpg")
+        self.bk.file(1, [a], b"k", "console.jpg")  # only the exact device names are reserved
+        self.bk.write()
+        self.run_ok()
+        self.assertEqual(read(self.out + "/_nul/_CON.jpg"), b"c")
+        self.assertEqual(read(self.out + "/_nul/console.jpg"), b"k")
+
     def test_copy_escapes(self):
         rows = ed.parse_copy(["COPY public.collections (collection_id, name, is_deleted) FROM stdin;\n",
                               "1\ta\\tb\\\\c\\nd\t\\N\n", "\\.\n"])
