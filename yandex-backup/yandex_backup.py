@@ -67,6 +67,9 @@ def plan_files(lib):
     plan = {}
     taken = {}  # folder -> {"names": set, "stems": set, "live": set}, all lower-case
     for fid in sorted(lib.files):
+        if fid not in lib.file_keys:
+            plan[fid] = {"error": "file key did not open"}
+            continue
         try:
             md = lib.metadata(fid)
         except Exception as e:
