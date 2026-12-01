@@ -143,7 +143,7 @@ KEEP = {
     "collection_files": ("collection_id", "file_id", "encrypted_key", "key_decryption_nonce", "is_deleted"),
     "files": ("file_id", "owner_id", "file_decryption_header", "metadata_decryption_header", "encrypted_metadata",
               "pub_magic_metadata"),
-    "object_keys": ("file_id", "o_type", "object_key", "is_deleted"),
+    "object_keys": ("file_id", "o_type", "object_key", "size", "is_deleted"),
 }
 
 
