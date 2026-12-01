@@ -23,7 +23,7 @@ python3 yandex_backup.py status --work /var/lib/ente-yandex
 
 Run it after an Ente backup has finished, so the database export and the objects match (a file whose object is not in the
 backup yet fails for this run and is retried by the next). Exit status 0: all up to date; 1: some files failed (the rest is
-uploaded); 2: 7z or rclone failed, or not enough disk (run again: it carries on).
+uploaded); 2: 7z or rclone failed, not enough disk, or the run refused to start (the message says why).
 
 A file that fails never costs a good copy: a chunk already on the remote is not replaced while any of its files fails (the
 old archive stays, and the next run tries again); only a chunk's first upload goes up without its failed files.
@@ -48,7 +48,9 @@ old archive stays, and the next run tries again); only a chunk's first upload go
 `REMOTE/chunks.json` after every chunk; a run that finds no local copy (a new machine, a lost disk) starts from the remote
 one instead of uploading everything again. New chunk memberships reach the remote copy before any archive does. If the
 remote cannot be listed (network, token), the run stops; if it holds `chunk-*.7z` but no `chunks.json`, the run refuses to
-start over there unless given `--force-new`.
+start over there unless given `--force-new`. After a complete run, any `chunk-*` file on the remote that no chunk of
+`chunks.json` names (an old archive from before `--force-new`, a stray `.partial`) is deleted, so a restore never brings
+back what Ente no longer has.
 
 Each chunk is decrypted into `WORK/build/`, packed, tested with `7z t`, uploaded as `chunk-NNNNNN.7z.partial` and renamed
 into place (an interrupted upload never replaces a good archive), then deleted locally. So `WORK` needs room for about two

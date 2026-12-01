@@ -252,6 +252,9 @@ class Tools:
     def exists(self, name):
         return name in self.listing()
 
+    def delete_now(self, name):
+        self._run(["rclone", "deletefile", self.remote_path(name)])
+
     def delete(self, name):
         """Delete NAME if the remote has it (a run that stopped after deleting it, before recording that, comes back)."""
         if self.exists(name):
@@ -403,6 +406,7 @@ def cmd_run(args):
     private_dir(build)
     todo = stale[:args.max_chunks] if args.max_chunks else stale
     had_failures = False
+    uploaded = deleted = kept = 0
     for i, (c, fp, present) in enumerate(todo, 1):
         name = chunk_name(c["n"])
         archive = name + ".7z"
@@ -410,6 +414,7 @@ def cmd_run(args):
         if not present:
             tools.delete(archive)
             c.update(uploaded=fp, failed=[], bytes=0, at=now())
+            deleted += 1
             log(f"[{i}/{len(todo)}] {name}: all its files are gone from Ente; deleted from the remote")
         else:
             need = 2 * chunk_bytes(c, plan, sizes) + 100 * MB  # the decrypted files and the archive
@@ -427,6 +432,7 @@ def cmd_run(args):
                     c["failed"] = [fid for fid, _ in failed]
                     manifest.save()
                     had_failures = True
+                    kept += 1
                     log(f"[{i}/{len(todo)}] {name}: {len(failed)} files failed; "
                         + ("the archive on the remote is kept as it was" if c["uploaded"] is not None
                            else "nothing uploaded") + " (retried next run)")
@@ -443,13 +449,25 @@ def cmd_run(args):
             # a first upload with failures still goes up (the rest is safe) but stays due, so the next run retries it
             c.update(uploaded=fp, failed=[fid for fid, _ in failed], bytes=size, at=now())
             had_failures = had_failures or bool(failed)
+            uploaded += 1
             log(f"[{i}/{len(todo)}] {name}: {written} files, {size / MB:.1f} MB, uploaded in {time.time() - t0:.0f} s"
                 + (f"; {len(failed)} failed" if failed else ""))
         manifest.save()
         tools.upload(manifest.path, MANIFEST)
     shutil.rmtree(build, ignore_errors=True)
     left = len(stale) - len(todo)
-    log(f"done: {len(todo)} chunks uploaded" + (f", {left} left (run again)" if left else ", all up to date"))
+    if not left:
+        # archives that no chunk of the manifest names (left by a --force-new restart, or an upload's .partial):
+        # a restore would bring back what they hold, so they go
+        known = {chunk_name(c["n"]) + ".7z" for c in manifest.chunks}
+        for n in sorted(tools.listing()):
+            if n.startswith("chunk-") and (n.endswith(".partial") or n.endswith(".7z")) and n not in known:
+                tools.delete_now(n)
+                log(f"deleted {n} from the remote: no chunk of {MANIFEST} holds it")
+    log(f"done: {uploaded} chunks uploaded, {deleted} deleted"
+        + (f", {kept} kept as they were because files failed" if kept else "")
+        + (f"; {left} left (run again)" if left else "")
+        + ("" if left or kept else "; all up to date"))
     return 1 if had_failures else 0
 
 
@@ -502,6 +520,11 @@ def main(argv=None):
     except RuntimeError as e:  # 7z or rclone failed: what is recorded stays right, the next run carries on
         log(f"ERROR: {e}")
         return 2
+    except SystemExit as e:  # a refusal (sys.exit with a message): exit 2, since 1 means "some files failed"
+        if isinstance(e.code, str):
+            log(e.code)
+            return 2
+        raise
     finally:
         if getattr(args, "lock", None):
             args.lock.close()

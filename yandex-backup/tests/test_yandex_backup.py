@@ -353,7 +353,7 @@ class TestSafety(Base):
 
     def test_archives_without_a_manifest_are_not_overwritten(self):
         a = self.bk.album(1, self.master, "A")
-        for i in range(4):
+        for i in range(5):
             self.bk.file(1, [a], f"photo {i}".encode(), f"p{i}.jpg")
         self.backup("--chunk-files", "2")
         before = self.stamps()
@@ -362,8 +362,10 @@ class TestSafety(Base):
         _, err = self.backup("--chunk-files", "2", rc=2)
         self.assertIn("--force-new", err)
         self.assertEqual(self.stamps(), before)
-        self.backup("--chunk-files", "2", "--force-new")
-        self.assertEqual(len(self.restore()[0]), 4)
+        # the new numbering has fewer chunks: the old chunk-000003 must not survive to be restored
+        self.backup("--chunk-files", "3", "--force-new")
+        self.assertEqual(self.archives(), ["chunk-000001.7z", "chunk-000002.7z"])
+        self.assertEqual(len(self.restore()[0]), 5)
 
     def test_membership_reaches_the_remote_before_any_archive(self):
         a = self.bk.album(1, self.master, "A")
@@ -399,6 +401,27 @@ class TestSafety(Base):
             yb.shutil.disk_usage = real
         self.assertIn("MB free", err)
         self.assertEqual(self.archives(), [])
+
+    def test_refusals_exit_2_from_the_command_line(self):
+        self.bk.album(1, self.master, "A")
+        self.bk.write()
+        env = dict(os.environ)
+        del env["ARCHIVE_PASSWORD"]
+        p = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "yandex_backup.py"), "run",
+                            self.bk.root, "--remote", self.remote, "--work", self.work],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("no archive password", p.stderr)
+
+    def test_summary_counts_what_happened(self):
+        a = self.bk.album(1, self.master, "A")
+        ids = [self.bk.file(1, [a], f"photo {i}".encode(), f"p{i}.jpg") for i in range(2)]
+        self.backup()
+        self.replace_file(ids[0], a, b"photo 0", "p0.jpg", edited={"editedName": "zero.jpg"})
+        self.replace_file(ids[1], a, b"photo 1", "p1.jpg", store_object=False)
+        _, err = self.backup(rc=1)
+        self.assertIn("done: 0 chunks uploaded, 0 deleted, 1 kept as they were because files failed", err)
+        self.assertNotIn("all up to date", err)
 
     def test_work_folder_is_private(self):
         a = self.bk.album(1, self.master, "A")
