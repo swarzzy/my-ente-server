@@ -177,6 +177,14 @@ class TestBackup(Base):
         self.assertNotEqual(after["chunk-000003.7z"], before["chunk-000003.7z"])
         self.assertEqual(sorted(self.restore()[0]), sorted(f"p{i}.jpg" for i in range(8)))
 
+    def test_default_chunks_close_by_size_not_by_count(self):
+        a = self.bk.album(1, self.master, "A")
+        for i in range(1100):  # more than the old 1000-file limit, far under 5 GB
+            self.bk.file(1, [a], b"p", f"p{i}.jpg")
+        self.bk.write()
+        out, _ = self.backup("--dry-run")
+        self.assertEqual(out, "chunk-000001\tnew\t1100 files\n")
+
     def test_flat_names_across_albums(self):
         a = self.bk.album(1, self.master, "A")
         b = self.bk.album(1, self.master, "B")

@@ -177,7 +177,7 @@ def assign(manifest, plan, sizes, chunk_files, max_bytes):
     cur_bytes = chunk_bytes(cur, plan, sizes) if cur else 0
     for fid in new:
         w = weight(fid)
-        if cur is None or len(cur["files"]) >= chunk_files or (cur["files"] and cur_bytes + w > max_bytes):
+        if cur is None or (chunk_files and len(cur["files"]) >= chunk_files) or (cur["files"] and cur_bytes + w > max_bytes):
             cur = {"n": (chunks[-1]["n"] + 1) if chunks else 1, "files": [], "uploaded": None, "failed": [],
                    "bytes": 0, "at": None}
             chunks.append(cur)
@@ -572,7 +572,8 @@ def main(argv=None):
     p.add_argument("--transfers", type=int, default=16, help="parallel downloads with --objects-remote (default 16)")
     p.add_argument("--db", help="the database export or dump, or a folder of them (default BACKUP/config)")
     p.add_argument("--user-id", type=int, help="only try this account (default: the one the password opens)")
-    p.add_argument("--chunk-files", type=int, default=1000, help="at most this many files per chunk (default 1000)")
+    p.add_argument("--chunk-files", type=int, default=0,
+                   help="also close a chunk at this many files (default 0: no limit, chunks close by size only)")
     p.add_argument("--chunk-mb", type=int, default=5120,
                    help="close a chunk at about this size (default 5120 MB = 5 GB); a bigger file gets a chunk of its own")
     p.add_argument("--max-chunks", type=int, default=0, help="upload at most this many chunks this run (default: all)")
@@ -585,8 +586,8 @@ def main(argv=None):
     p = sub.add_parser("status", help="what the manifest says is on the remote")
     p.add_argument("--work", required=True)
     args = ap.parse_args(argv)
-    if args.cmd == "run" and (args.chunk_files < 1 or args.chunk_mb < 1 or args.max_chunks < 0 or args.transfers < 1):
-        ap.error("--chunk-files, --chunk-mb and --transfers must be positive, --max-chunks not negative")
+    if args.cmd == "run" and (args.chunk_files < 0 or args.chunk_mb < 1 or args.max_chunks < 0 or args.transfers < 1):
+        ap.error("--chunk-mb and --transfers must be positive, --chunk-files and --max-chunks not negative")
     try:
         return {"run": cmd_run, "status": cmd_status}[args.cmd](args)
     except RuntimeError as e:  # 7z or rclone failed: what is recorded stays right, the next run carries on

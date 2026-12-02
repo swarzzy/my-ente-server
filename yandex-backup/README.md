@@ -82,7 +82,8 @@ stop a run cleanly, as SIGTERM does on Linux. Restore as below, with `7z.exe x` 
 
 ## How chunks stay put
 
-- Files are put into chunks by file ID, `--chunk-files` (1000) and `--chunk-mb` (5120 MB = 5 GB) at most. Once a file is in a
+- Files are put into chunks by file ID, `--chunk-mb` (5120 MB = 5 GB) at most (and `--chunk-files N` files, if given;
+  no limit by default). Once a file is in a
   chunk it stays in it. New files top up the last chunk while it has room, then open new ones, so a run after a few new
   photos uploads one small-ish archive, not everything.
 - A chunk is uploaded again only when what it should hold changed: a file was deleted in Ente or left all its albums, or
