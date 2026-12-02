@@ -227,8 +227,8 @@ def safe_name(name, fallback):
 
 
 class Library:
-    """One user's albums and files, keys unlocked. Nothing here touches the disk. ente-decrypt writes every file once,
-    flat; the album folder names (folders) are for yandex-backup, which keeps albums."""
+    """One user's albums and files, keys unlocked. Nothing here touches the disk. ente-decrypt and yandex-backup
+    write every file once, flat; albums only decide which files are in the library."""
 
     def __init__(self, db, password, user_id=None):
         self.db = db
