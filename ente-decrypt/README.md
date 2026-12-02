@@ -2,7 +2,7 @@
 
 Decrypts a whole Ente Photos library from the backup that `ente-server/ente-backup.sh` makes, offline: no Ente server,
 no Docker, no Postgres server and no S3 keys of its own. It reads the backup as plain files and writes the photos and videos,
-decrypted, into one folder per album.
+decrypted, into one folder: every photo once, no album folders.
 
 One file, `ente_decrypt.py`, for Linux, macOS and Windows. Needs Python 3.8+ and PyNaCl (`pip install pynacl`, or
 `apt install python3-nacl`).
@@ -45,15 +45,15 @@ account; `--user-id` picks one). Nothing secret is ever written: no keys, no pas
 ## What it writes
 
 ```
-OUT/<Album>/<name>        each file in every album that holds it (a copy per album)
-OUT/Uncategorized/<name>  files in no album
-OUT/state.jsonl           the log: one line per file
+OUT/<name>         every file of the library, once (a photo in several albums is not duplicated)
+OUT/state.jsonl    the log: one line per file
 ```
 
 - Names and dates are the ones shown in Ente, edits included. Each file's modification time is the photo's date.
-- Two files with one name in an album: `name.jpg`, `name (1).jpg`. Two albums with one name: the newer one gets `Name (<id>)`.
-  An album whose name starts with a dot, or is `state.jsonl`, gets a leading `_` (`OUT/.partial` and the log are the tool's).
-  So does a name Windows reserves (`CON`, `NUL.jpg`, `COM1`, ...).
+- Two files with one name (in any albums): `name.jpg`, `name (1).jpg`, in file ID order. `state.jsonl` and `.partial` are
+  never handed out (they are the tool's). A name Windows reserves (`CON`, `NUL.jpg`, `COM1`, ...) gets a leading `_`.
+- Albums are not kept: which album a photo was in is not written anywhere. Trashed files are left out.
+- A folder written by the older version, with album folders, is refused: decrypt into a new, empty `--out`.
 - A live photo becomes `NAME.<image ext>` and `NAME.<video ext>` side by side (tested with one the web app paired at upload:
   the app pairs an image and a video only when both carry creation dates within 24 h).
 - Videos stream in 4 MB chunks like photos: their size does not matter.

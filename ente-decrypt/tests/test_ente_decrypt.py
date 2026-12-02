@@ -191,6 +191,10 @@ class Base(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         return err
 
+    def outputs(self):
+        """What the run wrote into OUT: everything but the log."""
+        return sorted(n for n in os.listdir(self.out) if n != ed.LOG_NAME)
+
     def log(self):
         with open(os.path.join(self.out, ed.LOG_NAME)) as f:
             return [json.loads(x) for x in f if x.strip()]
@@ -213,22 +217,22 @@ class TestDecrypt(Base):
         self.bk.write()
         self.run_ok()
         o = self.out
-        self.assertEqual(read(f"{o}/Trip_ Rome_2024/IMG_1.JPG"), photo)
-        self.assertEqual(read(f"{o}/Family/IMG_1.JPG"), photo)  # in two albums: a copy in each
-        self.assertEqual(os.path.getmtime(f"{o}/Family/IMG_1.JPG"), 1_500_000_000)
-        self.assertEqual(read(f"{o}/Trip_ Rome_2024/VID.mp4"), video)
-        self.assertEqual(read(f"{o}/Uncategorized/a.png"), b"lonely")
-        self.assertEqual(read(f"{o}/Family/IMG_9.HEIC"), img)
-        self.assertEqual(read(f"{o}/Family/IMG_9.MOV"), mov)
-        self.assertEqual(read(f"{o}/Family/better.jpg"), b"renamed")
-        self.assertEqual(os.path.getmtime(f"{o}/Family/better.jpg"), 1_400_000_000)
-        self.assertFalse(os.path.exists(f"{o}/.partial"))
+        # flat: each file once, whatever albums hold it
+        self.assertEqual(self.outputs(), ["IMG_1.JPG", "IMG_9.HEIC", "IMG_9.MOV", "VID.mp4", "a.png", "better.jpg"])
+        self.assertEqual(read(f"{o}/IMG_1.JPG"), photo)
+        self.assertEqual(os.path.getmtime(f"{o}/IMG_1.JPG"), 1_500_000_000)
+        self.assertEqual(read(f"{o}/VID.mp4"), video)
+        self.assertEqual(read(f"{o}/a.png"), b"lonely")
+        self.assertEqual(read(f"{o}/IMG_9.HEIC"), img)
+        self.assertEqual(read(f"{o}/IMG_9.MOV"), mov)
+        self.assertEqual(read(f"{o}/better.jpg"), b"renamed")
+        self.assertEqual(os.path.getmtime(f"{o}/better.jpg"), 1_400_000_000)
         entries = {e["file_id"]: e for e in self.log() if e.get("status") == "ok"}
         self.assertEqual(set(entries), {f1, f2, f3, f4, f5})
         self.assertEqual(entries[f1]["ente_hash"], "match")
         self.assertEqual(entries[f4]["ente_hash_image"], "match")
         self.assertEqual(entries[f4]["ente_hash_video"], "match")
-        self.assertEqual(entries[f2]["sha256"]["Trip_ Rome_2024/VID.mp4"], hashlib.sha256(video).hexdigest())
+        self.assertEqual(entries[f2]["sha256"]["VID.mp4"], hashlib.sha256(video).hexdigest())
         rc, out, _ = run("verify", "--out", o)
         self.assertEqual(rc, 0, out)
         log_text = read(os.path.join(o, ed.LOG_NAME)).decode()
@@ -239,12 +243,12 @@ class TestDecrypt(Base):
         ids = [self.bk.file(1, [a], f"photo {i}".encode(), f"p{i}.jpg") for i in range(5)]
         self.bk.write()
         self.run_ok("--batch", "2")
-        self.assertEqual(sorted(os.listdir(f"{self.out}/A")), ["p0.jpg", "p1.jpg"])
-        os.utime(f"{self.out}/A/p0.jpg", (1, 1))  # marks it: a redo would reset the time
+        self.assertEqual(self.outputs(), ["p0.jpg", "p1.jpg"])
+        os.utime(f"{self.out}/p0.jpg", (1, 1))  # marks it: a redo would reset the time
         self.run_ok("--batch", "2")
         self.run_ok("--batch", "2")
-        self.assertEqual(sorted(os.listdir(f"{self.out}/A")), [f"p{i}.jpg" for i in range(5)])
-        self.assertEqual(os.path.getmtime(f"{self.out}/A/p0.jpg"), 1)
+        self.assertEqual(self.outputs(), [f"p{i}.jpg" for i in range(5)])
+        self.assertEqual(os.path.getmtime(f"{self.out}/p0.jpg"), 1)
         ok = [e["file_id"] for e in self.log() if e.get("status") == "ok"]
         self.assertEqual(ok, ids)  # in file ID order, each once
         err = self.run_ok()
@@ -255,16 +259,19 @@ class TestDecrypt(Base):
 
     def test_duplicate_names(self):
         a = self.bk.album(1, self.master, "A")
-        b = self.bk.album(1, self.master, "a")  # same folder on a case-insensitive disk
+        b = self.bk.album(1, self.master, "B")
         self.bk.file(1, [a], b"one", "x.jpg")
-        self.bk.file(1, [a], b"two", "X.JPG")
+        self.bk.file(1, [a], b"two", "X.JPG")  # the same name on a case-insensitive disk
         self.bk.file(1, [b], b"three", "x.jpg")
+        self.bk.live(1, [b], b"i", b"v", "x.HEIC", image_ext=".jpg")  # its image would be x.jpg too
         self.bk.write()
         self.run_ok("--batch", "1")
         self.run_ok()
-        self.assertEqual(read(f"{self.out}/A/x.jpg"), b"one")
-        self.assertEqual(read(f"{self.out}/A/X (1).JPG"), b"two")
-        self.assertEqual(read(f"{self.out}/a ({b[0]})/x.jpg"), b"three")
+        self.assertEqual(read(f"{self.out}/x.jpg"), b"one")
+        self.assertEqual(read(f"{self.out}/X (1).JPG"), b"two")
+        self.assertEqual(read(f"{self.out}/x (2).jpg"), b"three")
+        self.assertEqual(read(f"{self.out}/x (3).jpg"), b"i")
+        self.assertEqual(read(f"{self.out}/x (3).MOV"), b"v")
 
     def test_missing_object_fails_only_that_file_and_is_retried(self):
         a = self.bk.album(1, self.master, "A")
@@ -274,7 +281,7 @@ class TestDecrypt(Base):
         rc, _, err = run("run", self.bk.root, "--out", self.out)
         self.assertEqual(rc, 1)
         self.assertIn("object missing", err)
-        self.assertEqual(read(f"{self.out}/A/fine.jpg"), b"fine")
+        self.assertEqual(read(f"{self.out}/fine.jpg"), b"fine")
         rc, out, _ = run("status", "--out", self.out)
         self.assertIn("failed: 1", out)
         # the object turns up (a re-mounted backup): the next run gets it. Encrypted afresh with the file key the DB holds
@@ -289,7 +296,7 @@ class TestDecrypt(Base):
         with open(os.path.join(self.bk.root, "objects", row["object_key"]), "wb") as f:
             f.write(enc)
         self.run_ok()
-        self.assertEqual(read(f"{self.out}/A/gone.jpg"), b"gone")
+        self.assertEqual(read(f"{self.out}/gone.jpg"), b"gone")
 
     def test_corrupt_object_fails(self):
         a = self.bk.album(1, self.master, "A")
@@ -304,7 +311,7 @@ class TestDecrypt(Base):
         rc, _, err = run("run", self.bk.root, "--out", self.out)
         self.assertEqual(rc, 1)
         self.assertIn("decryption failed", err)
-        self.assertFalse(os.path.exists(f"{self.out}/A/c.jpg"))
+        self.assertFalse(os.path.exists(f"{self.out}/c.jpg"))
 
     def test_truncated_object_fails(self):
         a = self.bk.album(1, self.master, "A")
@@ -325,15 +332,14 @@ class TestDecrypt(Base):
         os.makedirs(self.out)
         st = ed.StateLog(self.out)
         st.start(1)
-        st.append({"file_id": fid, "status": "pending", "paths": ["A/p.jpg"], "live": False})
-        os.makedirs(f"{self.out}/A")
-        with open(f"{self.out}/A/p.jpg", "wb") as f:  # renamed into place, then the crash, before the "ok" line
+        st.append({"file_id": fid, "status": "pending", "paths": ["p.jpg"], "live": False})
+        with open(f"{self.out}/p.jpg", "wb") as f:  # renamed into place, then the crash, before the "ok" line
             f.write(b"data")
         os.makedirs(f"{self.out}/.partial")
         with open(f"{self.out}/.partial/{fid}", "wb") as f:
             f.write(b"leftover")
         self.run_ok()
-        self.assertEqual(os.listdir(f"{self.out}/A"), ["p.jpg"])  # no "p (1).jpg"
+        self.assertEqual(self.outputs(), ["p.jpg"])  # no "p (1).jpg"
         self.assertFalse(os.path.exists(f"{self.out}/.partial"))  # leftovers cleared, the empty folder removed
 
     def test_deleted_things_are_skipped(self):
@@ -344,15 +350,7 @@ class TestDecrypt(Base):
         self.bk.file(1, [a], b"kept", "k.jpg")
         self.bk.write()
         self.run_ok()
-        self.assertEqual(os.listdir(self.out + "/A"), ["k.jpg"])
-        self.assertFalse(os.path.exists(self.out + "/Deleted album"))
-
-    def test_plaintext_album_name(self):
-        a = self.bk.album(1, self.master, "Old style", plain_name=True)
-        self.bk.file(1, [a], b"x", "x.jpg")
-        self.bk.write()
-        self.run_ok()
-        self.assertTrue(os.path.exists(self.out + "/Old style/x.jpg"))
+        self.assertEqual(self.outputs(), ["k.jpg"])
 
     def test_second_user_and_wrong_password(self):
         other = self.bk.add_user(2, "other password")
@@ -367,8 +365,7 @@ class TestDecrypt(Base):
         self.assertFalse(os.path.exists(os.path.join(self.out, ed.LOG_NAME)))
         rc, _, err = run("run", self.bk.root, "--out", self.out, password="other password")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(os.listdir(self.out + "/Theirs"), ["t.jpg"])
-        self.assertFalse(os.path.exists(self.out + "/Mine"))
+        self.assertEqual(self.outputs(), ["t.jpg"])
         rc, _, err = run("run", self.bk.root, "--out", self.out)  # user 1 into user 2's folder: refused
         self.assertNotEqual(rc, 0)
         self.assertIn("belongs to user 2", err)
@@ -380,8 +377,8 @@ class TestDecrypt(Base):
         self.bk.write()
         rc, out, err = run("run", self.bk.root, "--out", self.out, "--dry-run")
         self.assertEqual(rc, 0, err)
-        self.assertIn("A/x.jpg", out)
-        self.assertIn("A/L.<video>", out)
+        self.assertIn("\tx.jpg", out)
+        self.assertIn("\tL.<video>", out)
         self.assertEqual(os.listdir(self.out), [])
 
     def test_verify_catches_changes(self):
@@ -390,13 +387,13 @@ class TestDecrypt(Base):
         self.bk.file(1, [a], b"y", "y.jpg")
         self.bk.write()
         self.run_ok()
-        with open(self.out + "/A/x.jpg", "ab") as f:
+        with open(self.out + "/x.jpg", "ab") as f:
             f.write(b"!")
-        os.unlink(self.out + "/A/y.jpg")
+        os.unlink(self.out + "/y.jpg")
         rc, out, _ = run("verify", "--out", self.out)
         self.assertEqual(rc, 1)
-        self.assertIn("CHANGED  A/x.jpg", out)
-        self.assertIn("MISSING  A/y.jpg", out)
+        self.assertIn("CHANGED  x.jpg", out)
+        self.assertIn("MISSING  y.jpg", out)
 
     def test_hash_mismatch_fails(self):
         a = self.bk.album(1, self.master, "A")
@@ -412,7 +409,7 @@ class TestDecrypt(Base):
         self.bk.file(1, [a], b"x", "x.jpg")
         self.bk.write("ente_tables-2026-12-01.sql.gz")
         self.run_ok()
-        self.assertTrue(os.path.exists(self.out + "/A/x.jpg"))
+        self.assertTrue(os.path.exists(self.out + "/x.jpg"))
 
     def test_damaged_rows_fail_only_their_file(self):
         a = self.bk.album(1, self.master, "A")
@@ -435,7 +432,7 @@ class TestDecrypt(Base):
         self.assertIn("bad file decryption header", last[bad_b64]["error"])
         self.assertIn("bad file decryption header", last[short]["error"])
         self.assertIn("live photo zip unreadable (image)", last[bad_zip]["error"])
-        self.assertEqual(os.listdir(self.out + "/A"), ["three.jpg"])
+        self.assertEqual(self.outputs(), ["three.jpg"])
 
     def test_torn_last_line_does_not_swallow_the_next(self):
         a = self.bk.album(1, self.master, "A")
@@ -448,21 +445,32 @@ class TestDecrypt(Base):
         self.run_ok()
         ok = {e["file_id"] for e in ed.StateLog(self.out).last.values() if e["status"] == "ok"}
         self.assertEqual(ok, {f1, f2})
-        self.assertEqual(sorted(os.listdir(self.out + "/A")), ["x.jpg", "y.jpg"])
+        self.assertEqual(self.outputs(), ["x.jpg", "y.jpg"])
         lines = read(os.path.join(self.out, ed.LOG_NAME)).decode().splitlines()
         self.assertEqual(lines[-3], '{"file_id": 999, "status": "pen')  # the torn line stays on its own
         self.assertEqual(json.loads(lines[-2])["status"], "pending")  # ... and the next entry is intact
 
-    def test_album_names_that_clash_with_ours(self):
-        p = self.bk.album(1, self.master, ".partial")
-        s = self.bk.album(1, self.master, "state.jsonl")
-        self.bk.file(1, [p], b"p", "p.jpg")
-        self.bk.file(1, [s], b"s", "s.jpg")
+    def test_file_names_that_clash_with_ours(self):
+        a = self.bk.album(1, self.master, "A")
+        self.bk.file(1, [a], b"p", ".partial")
+        self.bk.file(1, [a], b"s", "state.jsonl")
         self.bk.write()
         self.run_ok("--batch", "1")
-        self.run_ok()  # the second run clears OUT/.partial: the album's file must not be there
-        self.assertEqual(read(self.out + "/_.partial/p.jpg"), b"p")
-        self.assertEqual(read(self.out + "/_state.jsonl/s.jpg"), b"s")
+        self.run_ok()  # the second run clears OUT/.partial: no photo may be there
+        self.assertEqual(read(self.out + "/.partial (1)"), b"p")
+        self.assertEqual(read(self.out + "/state (1).jsonl"), b"s")
+        self.assertEqual(len(ed.StateLog(self.out).last), 2)  # the log itself was not overwritten
+
+    def test_output_from_the_album_layout_is_refused(self):
+        a = self.bk.album(1, self.master, "A")
+        self.bk.file(1, [a], b"x", "x.jpg")
+        self.bk.write()
+        os.makedirs(self.out)
+        with open(os.path.join(self.out, ed.LOG_NAME), "w") as f:
+            f.write(json.dumps({"type": "header", "version": 1, "user_id": 1}) + "\n")
+        rc, _, err = run("run", self.bk.root, "--out", self.out)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("decrypt into a new, empty --out", err)
 
     def test_file_key_that_does_not_open(self):
         a = self.bk.album(1, self.master, "A")
@@ -488,13 +496,13 @@ class TestDecrypt(Base):
                 r["pub_magic_metadata"] = json.dumps(mm)
         self.bk.write()
         self.run_ok()
-        self.assertTrue(os.path.exists(self.out + "/A/orig.jpg"))
+        self.assertTrue(os.path.exists(self.out + "/orig.jpg"))
         e = ed.StateLog(self.out).last[fid]
         self.assertEqual(e["status"], "ok")
         self.assertIn("edited name and date unreadable", e["warnings"][0])
         rc, out, _ = run("status", "--out", self.out)
         self.assertIn("done with warnings: 1", out)
-        self.assertIn(f"{fid} A/orig.jpg: edited name", out)
+        self.assertIn(f"{fid} orig.jpg: edited name", out)
 
     def test_windows_fsync_rules(self):
         """Windows' fsync fails with EBADF on a handle opened read-only; every fsync must use a writing handle."""
@@ -509,7 +517,7 @@ class TestDecrypt(Base):
             return real(fd)
         a = self.bk.album(1, self.master, "A")
         b = self.bk.album(1, self.master, "B")
-        self.bk.file(1, [a, b], b"in two albums", "x.jpg")  # the copy for the second album is what crashed
+        self.bk.file(1, [a, b], b"in two albums", "x.jpg")  # a second album's copy is what crashed (album layout)
         self.bk.live(1, [a, b], b"i", b"v", "L.HEIC")
         self.bk.write()
         os.fsync = windows_fsync
@@ -517,17 +525,17 @@ class TestDecrypt(Base):
             self.run_ok()
         finally:
             os.fsync = real
-        self.assertEqual(read(self.out + "/B/x.jpg"), b"in two albums")
-        self.assertEqual(read(self.out + "/B/L.MOV"), b"v")
+        self.assertEqual(self.outputs(), ["L.HEIC", "L.MOV", "x.jpg"])
+        self.assertEqual(read(self.out + "/x.jpg"), b"in two albums")
 
     def test_windows_reserved_names(self):
-        a = self.bk.album(1, self.master, "nul")
+        a = self.bk.album(1, self.master, "A")
         self.bk.file(1, [a], b"c", "CON.jpg")
         self.bk.file(1, [a], b"k", "console.jpg")  # only the exact device names are reserved
         self.bk.write()
         self.run_ok()
-        self.assertEqual(read(self.out + "/_nul/_CON.jpg"), b"c")
-        self.assertEqual(read(self.out + "/_nul/console.jpg"), b"k")
+        self.assertEqual(read(self.out + "/_CON.jpg"), b"c")
+        self.assertEqual(read(self.out + "/console.jpg"), b"k")
 
     def test_copy_escapes(self):
         rows = ed.parse_copy(["COPY public.collections (collection_id, name, is_deleted) FROM stdin;\n",

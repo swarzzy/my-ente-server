@@ -2,7 +2,7 @@
 """ente-decrypt - decrypt a whole Ente Photos library offline, from a backup made by ente-server/ente-backup.sh.
 
 No Ente server, Docker, Postgres server or S3 credentials: it reads the backup as plain files (mount the buckets with
-`rclone mount --read-only`, or copy them) and writes the photos and videos, decrypted, to OUT/<Album>/<name>.
+`rclone mount --read-only`, or copy them) and writes the photos and videos, decrypted, to OUT/<name>.
 
   ente_decrypt.py run BACKUP --out OUT [--batch N] [--dry-run]   decrypt the next N files (all by default)
   ente_decrypt.py status BACKUP --out OUT                         how many are done, failed and left
@@ -15,8 +15,8 @@ backup writes (ente_tables-DATE.sql.gz) or a full dump (ente_db-DATE.dump, needs
 
 The Ente password comes from ENTE_PASSWORD or a prompt. It is never stored, and no key is ever written anywhere.
 
-Each file is decrypted once, then copied into every album that holds it; files in no album go to OUT/Uncategorized. A
-live photo becomes NAME.<image ext> and NAME.<video ext>. File times are set to the photo's date. Progress is an append-only
+Every file in the library is written once, straight into OUT (no album folders, so a photo in several albums is not
+duplicated); clashing names get " (1)", " (2)", ... A live photo becomes NAME.<image ext> and NAME.<video ext>. File times are set to the photo's date. Progress is an append-only
 log, OUT/state.jsonl, one line per file: an interrupted run resumes where it stopped and a finished file is never redone.
 Files whose object is missing or unreadable are logged as failed and retried on the next run.
 
@@ -52,8 +52,9 @@ ENC_CHUNK = CHUNK + sodium.crypto_secretstream_xchacha20poly1305_ABYTES
 HEADER_BYTES = sodium.crypto_secretstream_xchacha20poly1305_HEADERBYTES
 TAG_FINAL = sodium.crypto_secretstream_xchacha20poly1305_TAG_FINAL
 TABLES = ("key_attributes", "collections", "collection_files", "files", "object_keys")
-LOG_NAME = "state.jsonl"
 UNCATEGORIZED = "Uncategorized"
+LOG_NAME = "state.jsonl"
+LOG_VERSION = 2  # 2: flat OUT/<name>; 1 wrote OUT/<Album>/<name>
 READ_TRIES = 5  # a flaky mount: this many tries per file, 1, 2, 4, 8 s apart
 FILE_TYPE_LIVE = 2
 
@@ -226,7 +227,8 @@ def safe_name(name, fallback):
 
 
 class Library:
-    """One user's albums and files, keys unlocked. Nothing here touches the disk."""
+    """One user's albums and files, keys unlocked. Nothing here touches the disk. ente-decrypt writes every file once,
+    flat; the album folder names (folders) are for yandex-backup, which keeps albums."""
 
     def __init__(self, db, password, user_id=None):
         self.db = db
@@ -391,41 +393,35 @@ class StateLog:
 
     def start(self, user_id):
         if self.header is None:
-            self.header = {"type": "header", "version": 1, "user_id": user_id,
+            self.header = {"type": "header", "version": LOG_VERSION, "user_id": user_id,
                            "created": datetime.now(timezone.utc).isoformat(timespec="seconds")}
             self.append(self.header)
+        elif self.header.get("version") != LOG_VERSION:
+            sys.exit(f"{self.path} is from an older version that wrote album folders; decrypt into a new, empty --out")
         elif self.header.get("user_id") != user_id:
             sys.exit(f"{self.path} belongs to user {self.header.get('user_id')}, this password opens user {user_id}: "
                      "use another --out")
 
 
 class Names:
-    """Free names in each folder (case-insensitive: the output may land on macOS or Windows), counting what is on disk and
-    every name the log has handed out."""
+    """Free names in OUT (case-insensitive: the output may land on macOS or Windows), counting what is on disk and every
+    name the log has handed out. The log and .partial are never handed out."""
 
     def __init__(self, out, state):
-        self.out = out
-        self.taken = {}
+        self.taken = {n.lower() for n in os.listdir(out)} if os.path.isdir(out) else set()
+        self.taken |= {LOG_NAME, ".partial"}
         for e in state.last.values():
-            for p in e.get("paths", []):
-                self._folder(os.path.dirname(p)).add(os.path.basename(p).lower())
+            self.taken.update(p.lower() for p in e.get("paths", []))
 
-    def _folder(self, folder):
-        if folder not in self.taken:
-            d = os.path.join(self.out, folder)
-            self.taken[folder] = {n.lower() for n in os.listdir(d)} if os.path.isdir(d) else set()
-        return self.taken[folder]
-
-    def claim(self, folder, stem, exts):
+    def claim(self, stem, exts):
         """One stem for all EXTS (a live photo's image and video share it): NAME.ext, else NAME (1).ext, ..."""
-        taken = self._folder(folder)
         n = 0
         while True:
             s = stem if n == 0 else f"{stem} ({n})"
             names = [s + e for e in exts]
-            if not any(x.lower() in taken for x in names):
-                taken.update(x.lower() for x in names)
-                return [os.path.join(folder, x) for x in names]
+            if not any(x.lower() in self.taken for x in names):
+                self.taken.update(x.lower() for x in names)
+                return names
             n += 1
 
 
@@ -440,18 +436,6 @@ def fsync_dir(d):
         pass
     finally:
         os.close(fd)
-
-
-def copy_synced(src, dst):
-    """Copy SRC to DST and flush it to disk through the writing handle (Windows refuses fsync on a read-only one)."""
-    with open(src, "rb") as fin, open(dst, "wb") as fout:
-        shutil.copyfileobj(fin, fout, CHUNK)
-        fout.flush()
-        os.fsync(fout.fileno())
-
-
-def tmp_of(path):
-    return os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".tmp")
 
 
 def decrypt_object(src, header, key, dst):
@@ -502,8 +486,8 @@ def file_sha256(path):
 
 
 class Decryptor:
-    """One file at a time: decrypt into OUT/.partial, check it, claim its names, log 'pending', move it into place
-    (copies for the other albums), and hand back the 'ok' entry. A crash leaves at worst a pending entry, whose names
+    """One file at a time: decrypt into OUT/.partial, check it, claim its names, log 'pending', move it into place, and
+    hand back the 'ok' entry. A crash leaves at worst a pending entry, whose names
     the retry reuses, and leftovers in .partial, which the next run clears."""
 
     def __init__(self, lib, objects, out, state, names):
@@ -526,7 +510,7 @@ class Decryptor:
             exts = [".<image>", ".<video>"] if live else [os.path.splitext(md["title"])[1]]
             stem = os.path.splitext(md["title"])[0]
             return {"file_id": fid, "status": "dry-run", "live": live,
-                    "paths": [os.path.join(f, stem + e) for f in lib.folders(fid) for e in exts]}
+                    "paths": [stem + e for e in exts]}
         if fid not in lib.objects:
             return {"file_id": fid, "status": "failed", "error": "no object key in the database"}
         os.makedirs(self.partial, exist_ok=True)
@@ -609,38 +593,22 @@ class Decryptor:
 
     def _plan(self, fid, md, exts):
         """Relative output paths: the names the log handed out before (a file resumed after a crash keeps them), else new
-        ones. One path per album and part; a live photo's image and video share a stem."""
+        ones. One path per part; a live photo's image and video share a stem."""
         prev = self.state.last.get(fid)
-        folders = self.lib.folders(fid)
-        if prev and prev.get("status") == "pending" and len(prev.get("paths", [])) == len(folders) * len(exts):
+        if prev and prev.get("status") == "pending" and len(prev.get("paths", [])) == len(exts):
             return prev["paths"]
-        stem = os.path.splitext(md["title"])[0]
-        return [p for f in folders for p in self.names.claim(f, stem, exts)]
+        return self.names.claim(os.path.splitext(md["title"])[0], exts)
 
     def _place(self, fid, md, parts, checks, tmps):
         paths = self._plan(fid, md, [p[2] for p in parts])
         live = md["type"] == FILE_TYPE_LIVE
         self.state.append({"file_id": fid, "status": "pending", "paths": paths, "live": live})
-        n = len(parts)
-        for rel in paths:
-            os.makedirs(os.path.join(self.out, os.path.dirname(rel)), exist_ok=True)
-        # the copies for the other albums first, from the decrypted parts; then the parts themselves move into place
-        moves = []
-        for i, rel in enumerate(paths[n:]):
-            src = parts[i % n][0]
-            dst = os.path.join(self.out, rel)
-            t = tmp_of(dst)
-            tmps.append(t)
-            copy_synced(src, t)
-            moves.append((t, dst))
-        moves += [(parts[i][0], os.path.join(self.out, paths[i])) for i in range(n)]
-        for t, dst in moves:
+        for (t, _, _), rel in zip(parts, paths):
             if md["time"]:
                 os.utime(t, (md["time"], md["time"]))
-            os.replace(t, dst)
-        for d in {os.path.dirname(dst) for _, dst in moves}:
-            fsync_dir(d)
-        sha = {rel: parts[i % n][1] for i, rel in enumerate(paths)}
+            os.replace(t, os.path.join(self.out, rel))
+        fsync_dir(self.out)
+        sha = {rel: part[1] for part, rel in zip(parts, paths)}
         entry = {"file_id": fid, "status": "ok", "paths": paths, "live": live, "sha256": sha, **checks}
         if md["warnings"]:
             entry["warnings"] = md["warnings"]
