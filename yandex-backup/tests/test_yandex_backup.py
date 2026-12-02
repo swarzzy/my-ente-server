@@ -467,6 +467,39 @@ class TestSafety(Base):
         self.assertEqual(self.restore()[0], {"good.jpg": b"good"})
 
 
+class TestObjectsRemote(Base):
+    def test_objects_downloaded_per_chunk_without_a_mount(self):
+        a = self.bk.album(1, self.master, "A")
+        data = {f"p{i}.jpg": os.urandom(5000 + i) for i in range(5)}
+        for n, d in data.items():
+            self.bk.file(1, [a], d, n)
+        live = self.bk.live(1, [a], b"img", b"vid", "L.HEIC")
+        missing = self.bk.file(1, [a], b"gone", "gone.jpg", store_object=False)
+        self.bk.write()
+        # no objects/ folder where the mount would be: everything has to come through rclone
+        remote_objects = os.path.join(self.tmp, "bucket-objects")
+        os.rename(os.path.join(self.bk.root, "objects"), remote_objects)
+        _, err = self.backup("--chunk-files", "3", "--objects-remote", remote_objects, "--transfers", "4", rc=1)
+        self.assertIn("objects downloaded", err)
+        self.assertIn(f"file {missing} FAILED: object missing", err)
+        expected = dict(data, **{"L.HEIC": b"img", "L.MOV": b"vid"})
+        self.assertEqual(self.restore()[0], expected)
+        self.assertFalse(os.path.exists(os.path.join(self.work, "build")))
+        self.assertTrue(live)
+
+    def test_disk_check_counts_the_downloads(self):
+        a = self.bk.album(1, self.master, "A")
+        self.bk.file(1, [a], os.urandom(4 * 1024 * 1024), "big.jpg")
+        real = shutil.disk_usage
+        # room for the decrypted file and the archive (2 x), not for the download as well (3 x)
+        yb.shutil.disk_usage = lambda p: real(p)._replace(free=100 * yb.MB + int(2.5 * 4 * 1024 * 1024))
+        try:
+            _, err = self.backup("--objects-remote", os.path.join(self.bk.root, "objects"), rc=2)
+        finally:
+            yb.shutil.disk_usage = real
+        self.assertIn("MB free", err)
+
+
 class TestWindows(Base):
     """Windows cannot be run here: its differences are simulated."""
 

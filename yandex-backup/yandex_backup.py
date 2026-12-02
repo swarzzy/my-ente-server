@@ -123,7 +123,7 @@ def object_sizes(lib, objects):
         if o.get("o_type") == "file" and o.get("size") and not ed.is_true(o.get("is_deleted")):
             sizes[int(o["file_id"])] = int(o["size"])
     for fid in lib.files:
-        if fid not in sizes and fid in lib.objects:
+        if fid not in sizes and fid in lib.objects and objects:
             try:
                 sizes[fid] = os.path.getsize(os.path.join(objects, lib.objects[fid]))
             except OSError:
@@ -260,6 +260,21 @@ class Tools:
     def fetch(self, name, local):
         self._run(["rclone", "copyto", self.remote_path(name), local])
 
+    def fetch_objects(self, source, keys, dest, transfers):
+        """Copy the objects KEYS (paths under SOURCE, an rclone path) into DEST, TRANSFERS at a time: far faster than
+        reading them one by one through a mount. A key the source does not have is skipped here, and fails its file."""
+        listing = dest + ".list"
+        with open(listing, "w", encoding="utf-8", newline="\n") as f:
+            f.writelines(k + "\n" for k in sorted(keys))
+        try:
+            p = self._run(["rclone", "copy", source, dest, "--files-from-raw", listing, "--no-traverse",
+                           "--transfers", str(transfers), "--checkers", str(transfers)], check=False)
+        finally:
+            os.unlink(listing)
+        if p.returncode:
+            # not fatal: what did not arrive fails its own file (and a chunk already uploaded is then kept as it was)
+            log(f"  WARNING: rclone copy from {source} exit {p.returncode}: {p.stderr.strip()[-500:]}")
+
 
 # ------------------------------------------------------------------ building a chunk
 
@@ -389,7 +404,10 @@ def cmd_run(args):
     if not shutil.which("rclone"):
         sys.exit("rclone is not installed")
     archive_pw = None if args.dry_run else get_archive_password(args)
-    objects, db_path = ed.paths_from(args)
+    if args.objects_remote:
+        objects, db_path = None, args.db or os.path.join(args.backup, "config")  # objects come per chunk, by rclone
+    else:
+        objects, db_path = ed.paths_from(args)
     private_dir(args.work)
     args.lock = lock(args.work)  # held until the process exits
     catch_signals()
@@ -454,14 +472,24 @@ def cmd_run(args):
             deleted += 1
             log(f"[{i}/{len(todo)}] {name}: all its files are gone from Ente; deleted from the remote")
         else:
-            need = 2 * chunk_bytes(c, plan, sizes) + 100 * MB  # the decrypted files and the archive
+            # the decrypted files and the archive, and with --objects-remote the downloaded objects too
+            need = (3 if args.objects_remote else 2) * chunk_bytes(c, plan, sizes) + 100 * MB
             free = shutil.disk_usage(build).free
             if free < need:
                 raise RuntimeError(f"{name} needs about {need // MB} MB in {build}, {free // MB} MB free")
             root = os.path.join(build, name)
             local = os.path.join(build, archive)
+            fetched = os.path.join(build, name + ".objects")
             try:
-                written, failed = build_chunk(lib, objects, plan, c, root)
+                src = objects
+                if args.objects_remote:
+                    keys = [plan[f]["object"] for f in c["files"] if f in plan and plan[f].get("object")]
+                    t1 = time.time()
+                    tools.fetch_objects(args.objects_remote, keys, fetched, args.transfers)
+                    log(f"[{i}/{len(todo)}] {name}: {len(keys)} objects downloaded in {time.time() - t1:.0f} s")
+                    src = fetched
+                written, failed = build_chunk(lib, src, plan, c, root)
+                shutil.rmtree(long_path(fetched), ignore_errors=True)
                 for fid, err in failed:
                     log(f"  file {fid} FAILED: {err}")
                 if failed and (c["uploaded"] is not None or not written):
@@ -481,6 +509,7 @@ def cmd_run(args):
             finally:
                 shutil.rmtree(long_path(root), ignore_errors=True)
                 shutil.rmtree(root + ".partial", ignore_errors=True)
+                shutil.rmtree(long_path(fetched), ignore_errors=True)
                 if os.path.exists(local):
                     os.unlink(local)
             # a first upload with failures still goes up (the rest is safe) but stays due, so the next run retries it
@@ -537,6 +566,10 @@ def main(argv=None):
     p.add_argument("--remote", required=True, help="rclone destination, e.g. yandex:ente-photos")
     p.add_argument("--work", required=True, help="local folder: chunks.json and one chunk being built")
     p.add_argument("--objects", help="the encrypted objects folder (default BACKUP/objects)")
+    p.add_argument("--objects-remote", metavar="REMOTE:PATH",
+                   help="download each chunk's objects from this rclone path (e.g. backup:BUCKET/objects) in parallel, "
+                        "instead of reading them one by one from a mounted --objects (much faster)")
+    p.add_argument("--transfers", type=int, default=16, help="parallel downloads with --objects-remote (default 16)")
     p.add_argument("--db", help="the database export or dump, or a folder of them (default BACKUP/config)")
     p.add_argument("--user-id", type=int, help="only try this account (default: the one the password opens)")
     p.add_argument("--chunk-files", type=int, default=1000, help="at most this many files per chunk (default 1000)")
@@ -552,8 +585,8 @@ def main(argv=None):
     p = sub.add_parser("status", help="what the manifest says is on the remote")
     p.add_argument("--work", required=True)
     args = ap.parse_args(argv)
-    if args.cmd == "run" and (args.chunk_files < 1 or args.chunk_mb < 1 or args.max_chunks < 0):
-        ap.error("--chunk-files and --chunk-mb must be positive, --max-chunks not negative")
+    if args.cmd == "run" and (args.chunk_files < 1 or args.chunk_mb < 1 or args.max_chunks < 0 or args.transfers < 1):
+        ap.error("--chunk-files, --chunk-mb and --transfers must be positive, --max-chunks not negative")
     try:
         return {"run": cmd_run, "status": cmd_status}[args.cmd](args)
     except RuntimeError as e:  # 7z or rclone failed: what is recorded stays right, the next run carries on

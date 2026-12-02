@@ -21,6 +21,26 @@ python3 yandex_backup.py run ... --max-chunks 5     # at most 5 uploads this run
 python3 yandex_backup.py status --work /var/lib/ente-yandex
 ```
 
+### Faster: download objects instead of reading the mount
+
+Through a mount, the photos are read one by one, and each one waits for its own request: slow for a library of small
+files. With `--objects-remote`, each chunk's objects are downloaded first with `rclone copy`, 16 at a time
+(`--transfers N`), then decrypted from the local disk. Only `config/` then needs a mount (or `--db FILE`):
+
+```
+python3 yandex_backup.py run /mnt/ente --objects-remote backup:BUCKET/objects --remote yandex:ente-photos --work /var/lib/ente-yandex
+```
+
+`WORK` then needs room for three copies of a chunk instead of two (the download, the decrypted files, the archive), each
+freed before the next chunk. An object that does not arrive fails its own file, as a missing one does through the mount.
+
+If you keep the mount, mount it for one pass of reading: no cache, a long directory cache, read-ahead:
+
+```
+rclone mount backup:BUCKET/objects /mnt/ente/objects --read-only --vfs-cache-mode off --dir-cache-time 1000h \
+  --attr-timeout 1000h --vfs-read-chunk-size 32M --buffer-size 32M --no-modtime --no-checksum
+```
+
 Run it after an Ente backup has finished, so the database export and the objects match (a file whose object is not in the
 backup yet fails for this run and is retried by the next). Exit status 0: all up to date; 1: some files failed (the rest is
 uploaded); 2: 7z or rclone failed, not enough disk, or the run refused to start (the message says why).
@@ -40,11 +60,11 @@ The same script and the same archives: a backup started on Linux can carry on fr
 - the rclone config: `rclone config` for `yandex:` (or copy `rclone.conf` from the Linux machine), plus the backup's
   `backup:` and `backup-crypt:` remotes.
 
-Mount the backup to drive letters (or to folders that do not exist yet: rclone creates them), in two separate windows, or
-with `--no-console --log-file ...` to run them in the background:
+Mount the database folder to a drive letter (or to a folder that does not exist yet: rclone creates it), in a separate
+window, or with `--no-console --log-file ...` to run it in the background. The objects are downloaded per chunk
+(`--objects-remote`, see above), so they need no mount:
 
 ```
-rclone mount backup:BUCKET/objects O: --read-only
 rclone mount backup-crypt: P: --read-only
 ```
 
@@ -52,10 +72,10 @@ Then in PowerShell (a short `--work` path keeps Windows' path limits away; long 
 
 ```
 $env:ENTE_PASSWORD = Read-Host -MaskInput "Ente password"
-py yandex-backup\yandex_backup.py run O:\ --objects O:\ --db P:\ --remote yandex:ente-photos --work C:\ente-yb --key-file C:\ente-yb-key.txt
+py yandex-backup\yandex_backup.py run P:\ --db P:\ --objects-remote backup:BUCKET/objects --remote yandex:ente-photos --work C:\ente-yb --key-file C:\ente-yb-key.txt
 ```
 
-(`BACKUP` is required but unused when `--objects` and `--db` are given.) Keep the archive password plain ASCII: 7-Zip on
+(`BACKUP` is required but unused when `--objects-remote` and `--db` are given.) Keep the archive password plain ASCII: 7-Zip on
 Windows reads it in the console's code page, so the script refuses any other on Windows. Names Windows cannot create
 (`CON`, `NUL.jpg`, `COM1`, ...) get a leading `_`, on every OS, so that archives extract anywhere. Ctrl+C and Ctrl+Break
 stop a run cleanly, as SIGTERM does on Linux. Restore as below, with `7z.exe x` from 7-Zip's folder or 7-Zip's window.
