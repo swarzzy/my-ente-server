@@ -11,13 +11,13 @@ BACKUP is the backup bucket's root, as ente-decrypt reads it (BACKUP/objects and
   2. puts files that are in no chunk yet into chunks: the last chunk is topped up while it has room, then new ones are
      opened. A chunk's members never change after that, so old chunks stay as they are;
   3. for each chunk whose content changed since its last upload (or that was never uploaded): decrypts its files into
-     WORK/build/chunk-NNNNNN/<Album>/<name>, packs them into chunk-NNNNNN.7z (AES-256, file names encrypted too), checks the
-     archive, deletes the decrypted files, uploads the archive, deletes it locally and records the upload;
+     WORK/build/chunk-NNNNNN/<name> (flat: each file once, no album folders), packs them into chunk-NNNNNN.7z
+     (AES-256, file names encrypted too), checks the archive, deletes the decrypted files, uploads the archive, deletes it locally and records the upload;
   4. stops when every chunk is up to date.
 
 "Changed" is decided from the database alone, so nothing is downloaded to find out: a chunk's fingerprint covers, for each
-file still in Ente, its object, its name and date, and the albums it is in. A file deleted in Ente drops out of its chunk at
-the next upload of that chunk; a chunk whose files are all gone is deleted from the remote.
+file still in Ente, its object, its name and date (not its albums: moving a photo between albums uploads nothing). A
+file deleted in Ente drops out of its chunk at the next upload of that chunk; a chunk whose files are all gone is deleted from the remote.
 
 Only WORK/chunks.json (file IDs and fingerprints, no names) is kept between runs; a copy goes to REMOTE/chunks.json after
 every chunk, and a run with no local copy starts from the remote one. Disk use is one chunk at a time: the decrypted files
@@ -64,10 +64,11 @@ def chunk_name(n):
 
 def plan_files(lib):
     """{file_id: entry} for every file in the library: its output names, decided from the database alone so that they do
-    not depend on which chunk is built first. In each album the file with the lower ID keeps a name; a later file with the
-    same name gets 'NAME (FILE_ID).ext'. A live photo claims its stem (it becomes STEM.<image ext> and STEM.<video ext>)."""
+    not depend on which chunk is built first. Flat: each file once, no album folders. The file with the lower ID keeps a
+    name; a later file with the same name gets 'NAME (FILE_ID).ext' (an ID, not a counter: deleting one photo never
+    renames another, which would upload its chunk again). A live photo claims its stem (it becomes STEM.<image ext> and STEM.<video ext>)."""
     plan = {}
-    taken = {}  # folder -> {"names": set, "stems": set, "live": set}, all lower-case
+    t = {"names": set(), "stems": set(), "live": set()}  # every name handed out, lower-case (Windows, macOS)
     for fid in sorted(lib.files):
         if fid not in lib.file_keys:
             plan[fid] = {"error": "file key did not open"}
@@ -79,26 +80,20 @@ def plan_files(lib):
             continue
         live = md["type"] == ed.FILE_TYPE_LIVE
         stem, ext = os.path.splitext(md["title"])
-        outs = []
-        for folder in lib.folders(fid):
-            t = taken.setdefault(folder, {"names": set(), "stems": set(), "live": set()})
-            s = stem
-
-            def clash(s):
-                if live:
-                    return s.lower() in t["stems"]
-                return (s + ext).lower() in t["names"] or s.lower() in t["live"]
-            if clash(s):
-                s = f"{stem} ({fid})"
-            t["names"].add((s + ext).lower())
-            t["stems"].add(s.lower())
-            if live:
-                t["live"].add(s.lower())
-            # a live photo's extensions come from its zip: its entry names the stem only
-            # always "/": the fingerprint must not change when the same backup is run from Windows
-            outs.append(folder + "/" + (s if live else s + ext))
+        if live:
+            clash = stem.lower() in t["stems"]
+        else:
+            clash = (stem + ext).lower() in t["names"] or stem.lower() in t["live"]
+        s = f"{stem} ({fid})" if clash else stem
+        t["names"].add((s + ext).lower())
+        t["stems"].add(s.lower())
+        if live:
+            t["live"].add(s.lower())
+        # flat: one name per file, whatever albums hold it. A live photo's extensions come from its zip, so its entry
+        # names the stem only
+        name = s if live else s + ext
         f = lib.files[fid]
-        plan[fid] = {"outs": outs, "live": live, "time": md["time"], "md": md,
+        plan[fid] = {"name": name, "live": live, "time": md["time"], "md": md,
                      "object": lib.objects.get(fid), "header": f["file_decryption_header"]}
     return plan
 
@@ -106,7 +101,7 @@ def plan_files(lib):
 def file_print(fid, e):
     if "error" in e:
         return [fid, e["error"]]
-    return [fid, e["object"], e["header"], e["time"], e["live"], e["outs"]]
+    return [fid, e["object"], e["header"], e["time"], e["live"], e["name"]]
 
 
 def fingerprint(fids, plan):
@@ -117,8 +112,8 @@ def fingerprint(fids, plan):
 
 
 def chunk_bytes(chunk, plan, sizes):
-    """About how big the chunk's archive gets: each file once per album it is in."""
-    return sum(sizes.get(fid, 0) * max(1, len(plan[fid].get("outs", []))) for fid in chunk["files"] if fid in plan)
+    """About how big the chunk's archive gets."""
+    return sum(sizes.get(fid, 0) for fid in chunk["files"] if fid in plan)
 
 
 def object_sizes(lib, objects):
@@ -176,7 +171,7 @@ def assign(manifest, plan, sizes, chunk_files, max_bytes):
     chunks = manifest.chunks
 
     def weight(fid):
-        return sizes.get(fid, 0) * max(1, len(plan[fid].get("outs", [])))
+        return sizes.get(fid, 0)
 
     cur = chunks[-1] if chunks else None
     cur_bytes = chunk_bytes(cur, plan, sizes) if cur else 0
@@ -216,7 +211,7 @@ class Tools:
         return p
 
     def _7z(self, cmd, cwd=None):
-        """7z's own output can name the decrypted files (album and photo titles): only its exit code is reported."""
+        """7z's own output can name the decrypted files (photo titles): only its exit code is reported."""
         p = subprocess.run(cmd, input=self.password + "\n", cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            encoding="utf-8", errors="replace")
         if p.returncode:
@@ -269,7 +264,7 @@ class Tools:
 # ------------------------------------------------------------------ building a chunk
 
 def long_path(path, windows=WINDOWS):
-    """On Windows, an absolute path with the \\\\?\\ prefix, so that Album\\name under WORK may pass 260 characters."""
+    """On Windows, an absolute path with the \\\\?\\ prefix, so that names under WORK may pass 260 characters."""
     if not windows:
         return path
     import ntpath
@@ -285,7 +280,7 @@ def native(root, rel):
 
 
 def build_chunk(lib, objects, plan, chunk, root):
-    """Decrypt the chunk's files into ROOT/<Album>/<name>. Returns (files written, [(file_id, error)])."""
+    """Decrypt the chunk's files into ROOT/<name>. Returns (files written, [(file_id, error)])."""
     dec = ed.Decryptor(lib, objects, os.path.dirname(root), None, None)
     dec.partial = root + ".partial"
     os.makedirs(dec.partial, exist_ok=True)
@@ -305,21 +300,12 @@ def build_chunk(lib, objects, plan, chunk, root):
         tmps = []
         try:
             parts, _ = dec._decrypt_with_retries(fid, e["md"], tmps)
-            for k, out in enumerate(e["outs"]):
-                for path, _sha, ext in parts:
-                    dst = native(lroot, out + ext if e["live"] else out)
-                    os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    if k == 0:
-                        os.replace(path, dst)
-                    else:
-                        src = native(lroot, e["outs"][0] + ext if e["live"] else e["outs"][0])
-                        try:
-                            os.link(src, dst)  # 7z stores it as a full copy; on disk it costs nothing
-                        except OSError:
-                            shutil.copyfile(src, dst)
-                    if e["time"]:
-                        os.utime(dst, (e["time"], e["time"]))
-                    written += 1
+            for path, _sha, ext in parts:  # a live photo: image and video, sharing the stem
+                dst = native(lroot, e["name"] + ext if e["live"] else e["name"])
+                os.replace(path, dst)
+                if e["time"]:
+                    os.utime(dst, (e["time"], e["time"]))
+                written += 1
         except ed.Failed as err:
             failed.append((fid, str(err)))
         except Exception as err:  # anything else about one file (a damaged row) fails that file only

@@ -1,7 +1,7 @@
 # yandex-backup
 
-A second, decrypted copy of the Ente library on Yandex Disk (or any rclone remote): the photos and videos as
-`<Album>/<name>`, packed into 7z archives encrypted with AES-256 (file names too), uploaded one chunk at a time. Built on
+A second, decrypted copy of the Ente library on Yandex Disk (or any rclone remote): the photos and videos in one
+flat folder (every file once, no album folders, like ente-decrypt), packed into 7z archives encrypted with AES-256 (file names too), uploaded one chunk at a time. Built on
 `../ente-decrypt/` and reads the same backup, so it needs no Ente server either.
 
 One file, `yandex_backup.py`, for Linux and Windows. Needs Python 3.8+, PyNaCl, `7z` (`apt install 7zip`, or `p7zip-full`) and `rclone`, and
@@ -65,13 +65,14 @@ stop a run cleanly, as SIGTERM does on Linux. Restore as below, with `7z.exe x` 
 - Files are put into chunks by file ID, `--chunk-files` (1000) and `--chunk-mb` (5120 MB = 5 GB) at most. Once a file is in a
   chunk it stays in it. New files top up the last chunk while it has room, then open new ones, so a run after a few new
   photos uploads one small-ish archive, not everything.
-- A chunk is uploaded again only when what it should hold changed: a file was deleted in Ente or left all its albums, a
-  name or date was edited, a file was added to or removed from an album, or an album was renamed (that touches every chunk
-  holding its files). This is decided from the database, without downloading anything.
+- A chunk is uploaded again only when what it should hold changed: a file was deleted in Ente or left all its albums, or
+  its name or date was edited. Albums are not kept, so adding a photo to an album, moving it or renaming an album uploads
+  nothing. This is decided from the database, without downloading anything.
 - A deleted file drops out of its chunk at the next upload; a chunk whose files are all gone is deleted from the remote. The
   copy follows Ente, it does not keep what Ente deleted.
-- Names in an album are fixed by file ID: the older file keeps `name.jpg`, a newer one with the same name gets
-  `name (FILE_ID).jpg`. So archives never overwrite each other when extracted into one folder.
+- Names are fixed by file ID: the older file keeps `name.jpg`, a newer one with the same name (from any album) gets
+  `name (FILE_ID).jpg`, so archives never overwrite each other when extracted into one folder. (ente-decrypt numbers them
+  `name (1).jpg` instead; here an ID keeps names stable, so deleting one photo never renames, and re-uploads, another.)
 
 ## What it keeps, and disk use
 
@@ -85,7 +86,7 @@ back what Ente no longer has.
 
 Each chunk is decrypted into `WORK/build/`, packed, tested with `7z t`, uploaded as `chunk-NNNNNN.7z.partial` and renamed
 into place (an interrupted upload never replaces a good archive), then deleted locally. So `WORK` needs room for about two
-chunks (`2 × --chunk-mb`); a file in several albums is stored once per album in the archive. An interrupted run is safe to
+chunks (`2 × --chunk-mb`). An interrupted run is safe to
 start again: what was recorded was uploaded. Before each chunk the run checks there is room for it, `WORK` is private (0700),
 and a SIGTERM or SIGHUP still deletes the decrypted files before it exits.
 
@@ -96,6 +97,12 @@ Yandex Disk keeps deleted and replaced files in its Trash, which counts against 
 `hard_delete = true` on the rclone remote. A single file bigger than `--chunk-mb` (a long video) gets a chunk of its own, as big as
 it is; check that your Yandex plan accepts files that large.
 
+## From the album-folder version
+
+Archives made before the flat layout hold `<Album>/<name>`. The first run of this version sees every chunk as changed and
+uploads each one again, once, flat (same chunk numbers, so each replaces its old archive; `--max-chunks` spreads that over
+several runs). Nothing else is needed. Until it finishes, a restore gets a mix of both layouts.
+
 ## Restoring
 
 ```
@@ -103,7 +110,7 @@ rclone copy yandex:ente-photos ./archives --include 'chunk-*.7z'
 for f in archives/chunk-*.7z; do 7z x -o./photos "$f"; done     # asks for the password each time; or -p'...'
 ```
 
-Every archive extracts into the same `photos/<Album>/<name>` tree, with the photos' dates as file times. Live photos are
+Every archive extracts into the same flat `photos/` folder, with the photos' dates as file times. Live photos are
 `NAME.<image ext>` next to `NAME.<video ext>`.
 
 ## Tests

@@ -127,9 +127,9 @@ class TestBackup(Base):
         self.assertEqual(self.archives(), ["chunk-000001.7z", "chunk-000002.7z", "chunk-000003.7z"])
         files, dst = self.restore()
         self.assertEqual(files, {
-            "Trip/IMG_1.JPG": photo, "Family/IMG_1.JPG": photo, "Trip/VID.mp4": video, "Uncategorized/a.png": b"lonely",
-            "Family/IMG_9.HEIC": img, "Family/IMG_9.MOV": mov, "Family/better.jpg": b"renamed"})
-        self.assertEqual(os.path.getmtime(os.path.join(dst, "Family/IMG_1.JPG")), 1_500_000_000)
+            "IMG_1.JPG": photo, "VID.mp4": video, "a.png": b"lonely",  # flat: a photo in two albums is there once
+            "IMG_9.HEIC": img, "IMG_9.MOV": mov, "better.jpg": b"renamed"})
+        self.assertEqual(os.path.getmtime(os.path.join(dst, "IMG_1.JPG")), 1_500_000_000)
         # nothing left behind locally; the manifest is on the remote too and holds no names
         self.assertEqual(sorted(os.listdir(self.work)), [".lock", yb.MANIFEST])
         self.assertEqual(read(os.path.join(self.remote, yb.MANIFEST)), read(os.path.join(self.work, yb.MANIFEST)))
@@ -175,7 +175,29 @@ class TestBackup(Base):
         self.assertEqual(after["chunk-000001.7z"], before["chunk-000001.7z"])
         self.assertEqual(after["chunk-000002.7z"], before["chunk-000002.7z"])
         self.assertNotEqual(after["chunk-000003.7z"], before["chunk-000003.7z"])
-        self.assertEqual(sorted(self.restore()[0]), sorted(f"A/p{i}.jpg" for i in range(8)))
+        self.assertEqual(sorted(self.restore()[0]), sorted(f"p{i}.jpg" for i in range(8)))
+
+    def test_flat_names_across_albums(self):
+        a = self.bk.album(1, self.master, "A")
+        b = self.bk.album(1, self.master, "B")
+        self.bk.file(1, [a], b"one", "IMG_1.jpg")
+        f2 = self.bk.file(1, [b], b"two", "img_1.JPG")  # same name, other album: one folder now, so it gets the ID
+        self.bk.file(1, [a, b], b"both", "both.jpg")
+        self.backup()
+        self.assertEqual(self.restore()[0], {"IMG_1.jpg": b"one", f"img_1 ({f2}).JPG": b"two", "both.jpg": b"both"})
+
+    def test_moving_between_albums_uploads_nothing(self):
+        a = self.bk.album(1, self.master, "A")
+        b = self.bk.album(1, self.master, "B")
+        fid = self.bk.file(1, [a], b"x", "x.jpg")
+        self.backup()
+        before = self.stamps()
+        key = [r for r in self.bk.rows["collection_files"] if r["file_id"] == fid][0]
+        self.bk.add("collection_files", file_id=fid, collection_id=b[0], encrypted_key=key["encrypted_key"],
+                    key_decryption_nonce=key["key_decryption_nonce"], is_deleted=False, updation_time=2)
+        _, err = self.backup()
+        self.assertIn("0 to upload", err)
+        self.assertEqual(self.stamps(), before)
 
     def test_size_limit_closes_chunks(self):
         a = self.bk.album(1, self.master, "A")
@@ -206,7 +228,7 @@ class TestBackup(Base):
         self.assertEqual(after["chunk-000002.7z"], before["chunk-000002.7z"])
         self.assertNotEqual(after["chunk-000003.7z"], before["chunk-000003.7z"])
         files = self.restore()[0]
-        self.assertEqual(sorted(files), ["A/five.jpg", "A/p1.jpg", "A/p2.jpg", "A/p3.jpg", "A/p4.jpg"])
+        self.assertEqual(sorted(files), ["five.jpg", "p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg"])
         # the deleted file's chunk keeps its members: a new file never lands in an old chunk
         self.assertEqual(self.manifest()["chunks"][0]["files"], ids[:2])
 
@@ -239,10 +261,10 @@ class TestBackup(Base):
         f4 = self.bk.live(1, [a], b"img", b"vid", "same.HEIC")
         self.backup("--chunk-files", "2")
         files = self.restore()[0]
-        self.assertEqual(files["A/same.jpg"], b"first")
-        self.assertEqual(files[f"A/SAME ({f3}).jpg"], b"second")  # a later file never takes an earlier one's name
-        self.assertEqual(files[f"A/same ({f4}).HEIC"], b"img")
-        self.assertEqual(files[f"A/same ({f4}).MOV"], b"vid")
+        self.assertEqual(files["same.jpg"], b"first")
+        self.assertEqual(files[f"SAME ({f3}).jpg"], b"second")  # a later file never takes an earlier one's name
+        self.assertEqual(files[f"same ({f4}).HEIC"], b"img")
+        self.assertEqual(files[f"same ({f4}).MOV"], b"vid")
         self.assertEqual(len(files), 5)
         self.assertTrue(f1)
 
@@ -252,7 +274,7 @@ class TestBackup(Base):
         bad = self.bk.file(1, [a], b"late", "late.jpg", store_object=False)
         _, err = self.backup(rc=1)
         self.assertIn(f"file {bad} FAILED", err)
-        self.assertEqual(sorted(self.restore()[0]), ["A/ok.jpg"])
+        self.assertEqual(sorted(self.restore()[0]), ["ok.jpg"])
         self.assertEqual(self.manifest()["chunks"][0]["failed"], [bad])
         out, _ = self.backup("--dry-run")
         self.assertEqual(out, "chunk-000001\tchanged\t2 files\n")  # due again
@@ -263,7 +285,7 @@ class TestBackup(Base):
         self.bk.next_file = bad
         self.bk.file(1, [a], b"late", "late.jpg")
         self.backup()
-        self.assertEqual(self.restore()[0], {"A/ok.jpg": b"ok", "A/late.jpg": b"late"})
+        self.assertEqual(self.restore()[0], {"ok.jpg": b"ok", "late.jpg": b"late"})
         self.assertEqual(self.manifest()["chunks"][0]["failed"], [])
 
     def test_lost_work_folder_continues_from_the_remote_manifest(self):
@@ -311,7 +333,7 @@ class TestBackup(Base):
         del os.environ["ARCHIVE_PASSWORD"]
         out, err = self.backup("--key-file", key)
         self.assertNotIn("from the file", out + err)
-        self.assertEqual(self.restore(pw="from the file")[0], {"A/x.jpg": b"x"})
+        self.assertEqual(self.restore(pw="from the file")[0], {"x.jpg": b"x"})
         status = run("status", "--work", self.work)[1]
         self.assertIn("1 chunks, 1 files assigned; 1 uploaded", status)
 
@@ -333,11 +355,11 @@ class TestSafety(Base):
         _, err = self.backup(rc=1)
         self.assertIn("the archive on the remote is kept as it was", err)
         self.assertEqual(self.stamps(), before)
-        self.assertEqual(sorted(self.restore()[0]), ["A/p0.jpg", "A/p1.jpg", "A/p2.jpg"])
+        self.assertEqual(sorted(self.restore()[0]), ["p0.jpg", "p1.jpg", "p2.jpg"])
         # the object is back: now the chunk is rebuilt, rename included
         self.replace_file(ids[1], a, b"photo 1", "p1.jpg")
         self.backup()
-        self.assertEqual(sorted(self.restore()[0]), ["A/p1.jpg", "A/p2.jpg", "A/zero.jpg"])
+        self.assertEqual(sorted(self.restore()[0]), ["p1.jpg", "p2.jpg", "zero.jpg"])
         self.assertEqual(self.manifest()["chunks"][0]["failed"], [])
 
     def test_an_unreachable_remote_is_not_an_empty_one(self):
@@ -442,7 +464,7 @@ class TestSafety(Base):
                 r["file_decryption_header"] = "!!not base64!!"
         _, err = self.backup(rc=1)
         self.assertIn(f"file {bad} FAILED", err)
-        self.assertEqual(self.restore()[0], {"A/good.jpg": b"good"})
+        self.assertEqual(self.restore()[0], {"good.jpg": b"good"})
 
 
 class TestWindows(Base):
@@ -455,8 +477,8 @@ class TestWindows(Base):
         self.bk.write()
         lib = ed.Library(ed.load_db(os.path.join(self.bk.root, "config")), PASSWORD)
         plan = yb.plan_files(lib)
-        self.assertEqual(sorted(o for e in plan.values() for o in e["outs"]), ["Trip/live", "Trip/x.jpg"])
-        self.assertEqual(yb.native("/w", "Trip/x.jpg"), os.path.join("/w", "Trip", "x.jpg"))
+        self.assertEqual(sorted(e["name"] for e in plan.values()), ["live", "x.jpg"])
+        self.assertEqual(yb.native("/w", "x.jpg"), os.path.join("/w", "x.jpg"))
 
     def test_long_paths(self):
         self.assertEqual(yb.long_path("C:\\w\\build", windows=True), "\\\\?\\C:\\w\\build")
@@ -508,7 +530,7 @@ class TestWindows(Base):
         a = self.bk.album(1, self.master, "CON")
         self.bk.file(1, [a], b"x", "nul.jpg")
         self.backup()
-        self.assertEqual(self.restore()[0], {"_CON/_nul.jpg": b"x"})
+        self.assertEqual(self.restore()[0], {"_nul.jpg": b"x"})
 
 
 if __name__ == "__main__":
