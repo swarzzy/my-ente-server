@@ -4,7 +4,7 @@ A second, decrypted copy of the Ente library on Yandex Disk (or any rclone remot
 `<Album>/<name>`, packed into 7z archives encrypted with AES-256 (file names too), uploaded one chunk at a time. Built on
 `../ente-decrypt/` and reads the same backup, so it needs no Ente server either.
 
-One file, `yandex_backup.py`. Needs Python 3.8+, PyNaCl, `7z` (`apt install 7zip`, or `p7zip-full`) and `rclone`, and
+One file, `yandex_backup.py`, for Linux and Windows. Needs Python 3.8+, PyNaCl, `7z` (`apt install 7zip`, or `p7zip-full`) and `rclone`, and
 `ente-decrypt/` next to this folder (copy the repository whole).
 
 ## Running it
@@ -28,6 +28,37 @@ uploaded); 2: 7z or rclone failed, not enough disk, or the run refused to start 
 A file that fails never costs a good copy: a chunk already on the remote is not replaced while any of its files fails (the
 old archive stays, and the next run tries again); only a chunk's first upload goes up without its failed files.
 7z errors are reported by exit code only, since its own messages name the photos.
+
+## On Windows
+
+The same script and the same archives: a backup started on Linux can carry on from Windows (and back) with the same
+`--remote`, and nothing is uploaded again. Install:
+
+- Python 3.8+ from python.org, then `py -m pip install pynacl`;
+- 7-Zip from 7-zip.org (found in `C:\Program Files\7-Zip` even when it is not in PATH; else `--7z "D:\x\7z.exe"`);
+- rclone (put `rclone.exe` in PATH) and WinFsp from winfsp.dev, which `rclone mount` needs;
+- the rclone config: `rclone config` for `yandex:` (or copy `rclone.conf` from the Linux machine), plus the backup's
+  `backup:` and `backup-crypt:` remotes.
+
+Mount the backup to drive letters (or to folders that do not exist yet: rclone creates them), in two separate windows, or
+with `--no-console --log-file ...` to run them in the background:
+
+```
+rclone mount backup:BUCKET/objects O: --read-only
+rclone mount backup-crypt: P: --read-only
+```
+
+Then in PowerShell (a short `--work` path keeps Windows' path limits away; long ones are handled too):
+
+```
+$env:ENTE_PASSWORD = Read-Host -MaskInput "Ente password"
+py yandex-backup\yandex_backup.py run O:\ --objects O:\ --db P:\ --remote yandex:ente-photos --work C:\ente-yb --key-file C:\ente-yb-key.txt
+```
+
+(`BACKUP` is required but unused when `--objects` and `--db` are given.) Keep the archive password plain ASCII: 7-Zip on
+Windows reads it in the console's code page, so the script refuses any other on Windows. Names Windows cannot create
+(`CON`, `NUL.jpg`, `COM1`, ...) get a leading `_`, on every OS, so that archives extract anywhere. Ctrl+C and Ctrl+Break
+stop a run cleanly, as SIGTERM does on Linux. Restore as below, with `7z.exe x` from 7-Zip's folder or 7-Zip's window.
 
 ## How chunks stay put
 

@@ -4,7 +4,8 @@ Decrypts a whole Ente Photos library from the backup that `ente-server/ente-back
 no Docker, no Postgres server and no S3 keys of its own. It reads the backup as plain files and writes the photos and videos,
 decrypted, into one folder per album.
 
-One file, `ente_decrypt.py`. Needs Python 3.8+ and PyNaCl (`pip install pynacl`, or `apt install python3-nacl`).
+One file, `ente_decrypt.py`, for Linux, macOS and Windows. Needs Python 3.8+ and PyNaCl (`pip install pynacl`, or
+`apt install python3-nacl`).
 `pg_restore` (the `postgresql-client` package) is needed only to read a full dump instead of the table export.
 
 ## What it reads
@@ -52,6 +53,7 @@ OUT/state.jsonl           the log: one line per file
 - Names and dates are the ones shown in Ente, edits included. Each file's modification time is the photo's date.
 - Two files with one name in an album: `name.jpg`, `name (1).jpg`. Two albums with one name: the newer one gets `Name (<id>)`.
   An album whose name starts with a dot, or is `state.jsonl`, gets a leading `_` (`OUT/.partial` and the log are the tool's).
+  So does a name Windows reserves (`CON`, `NUL.jpg`, `COM1`, ...).
 - A live photo becomes `NAME.<image ext>` and `NAME.<video ext>` side by side (tested with one the web app paired at upload:
   the app pairs an image and a video only when both carry creation dates within 24 h).
 - Videos stream in 4 MB chunks like photos: their size does not matter.

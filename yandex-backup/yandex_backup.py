@@ -28,7 +28,6 @@ The archive password comes from ARCHIVE_PASSWORD or --key-file (its first line);
 line or in a log. Needs Python 3.8+, PyNaCl, 7z (7zip or p7zip-full) and rclone, and ente-decrypt/ next to this folder.
 """
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -43,6 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "ente-decrypt"))
 import ente_decrypt as ed  # noqa: E402
 
+WINDOWS = os.name == "nt"
 MANIFEST = "chunks.json"
 VERSION = 1
 MB = 1024 * 1024
@@ -95,7 +95,8 @@ def plan_files(lib):
             if live:
                 t["live"].add(s.lower())
             # a live photo's extensions come from its zip: its entry names the stem only
-            outs.append(os.path.join(folder, s if live else s + ext))
+            # always "/": the fingerprint must not change when the same backup is run from Windows
+            outs.append(folder + "/" + (s if live else s + ext))
         f = lib.files[fid]
         plan[fid] = {"outs": outs, "live": live, "time": md["time"], "md": md,
                      "object": lib.objects.get(fid), "header": f["file_decryption_header"]}
@@ -207,7 +208,8 @@ class Tools:
         return f"{self.remote}/{name}"
 
     def _run(self, cmd, stdin=None, cwd=None, check=True):
-        p = subprocess.run(cmd, input=stdin, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p = subprocess.run(cmd, input=stdin, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           encoding="utf-8", errors="replace")
         if check and p.returncode:
             raise RuntimeError(f"{os.path.basename(cmd[0])} {cmd[1]} failed (exit {p.returncode}): "
                                + (p.stderr.strip() or p.stdout.strip())[-2000:])
@@ -216,7 +218,7 @@ class Tools:
     def _7z(self, cmd, cwd=None):
         """7z's own output can name the decrypted files (album and photo titles): only its exit code is reported."""
         p = subprocess.run(cmd, input=self.password + "\n", cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           text=True)
+                           encoding="utf-8", errors="replace")
         if p.returncode:
             out = (p.stdout + p.stderr).lower()
             why = {1: "warning", 2: "fatal error", 7: "command line error", 8: "not enough memory",
@@ -266,6 +268,22 @@ class Tools:
 
 # ------------------------------------------------------------------ building a chunk
 
+def long_path(path, windows=WINDOWS):
+    """On Windows, an absolute path with the \\\\?\\ prefix, so that Album\\name under WORK may pass 260 characters."""
+    if not windows:
+        return path
+    import ntpath
+    path = ntpath.abspath(path) if os.name == "nt" else path
+    if path.startswith("\\\\"):
+        return path if path.startswith("\\\\?\\") else "\\\\?\\UNC\\" + path[2:]
+    return "\\\\?\\" + path
+
+
+def native(root, rel):
+    """ROOT joined with a "/"-separated relative path from the plan."""
+    return os.path.join(root, *rel.split("/"))
+
+
 def build_chunk(lib, objects, plan, chunk, root):
     """Decrypt the chunk's files into ROOT/<Album>/<name>. Returns (files written, [(file_id, error)])."""
     dec = ed.Decryptor(lib, objects, os.path.dirname(root), None, None)
@@ -273,6 +291,7 @@ def build_chunk(lib, objects, plan, chunk, root):
     os.makedirs(dec.partial, exist_ok=True)
     os.makedirs(root, exist_ok=True)
     written, failed = 0, []
+    lroot = long_path(root)
     for fid in chunk["files"]:
         e = plan.get(fid)
         if e is None:
@@ -288,12 +307,12 @@ def build_chunk(lib, objects, plan, chunk, root):
             parts, _ = dec._decrypt_with_retries(fid, e["md"], tmps)
             for k, out in enumerate(e["outs"]):
                 for path, _sha, ext in parts:
-                    dst = os.path.join(root, out + ext if e["live"] else out)
+                    dst = native(lroot, out + ext if e["live"] else out)
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
                     if k == 0:
                         os.replace(path, dst)
                     else:
-                        src = os.path.join(root, e["outs"][0] + ext if e["live"] else e["outs"][0])
+                        src = native(lroot, e["outs"][0] + ext if e["live"] else e["outs"][0])
                         try:
                             os.link(src, dst)  # 7z stores it as a full copy; on disk it costs nothing
                         except OSError:
@@ -325,6 +344,9 @@ def get_archive_password(args):
         sys.exit("no archive password: set ARCHIVE_PASSWORD or pass --key-file")
     if "\n" in pw or "\r" in pw:
         sys.exit("the archive password must be one line")
+    if WINDOWS and not pw.isascii():
+        # 7-Zip on Windows reads a piped password in the console code page: a non-ASCII one would not match on Linux
+        sys.exit("on Windows the archive password must be plain ASCII (letters, digits, punctuation)")
     return pw
 
 
@@ -337,25 +359,54 @@ def private_dir(path):
     os.chmod(path, 0o700)
 
 
-def lock(work):
-    f = open(os.path.join(work, ".lock"), "w")
+def lock(work, windows=WINDOWS):
+    """One run per WORK at a time; the lock goes when the process ends, however it ends."""
+    f = open(os.path.join(work, ".lock"), "a+")
     try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if windows:
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        f.close()
         sys.exit(f"another run is using {work}")
     return f
 
 
+def catch_signals():
+    """SIGTERM everywhere, SIGHUP on Unix, Ctrl+Break on Windows: stop through 'finally' (Ctrl+C already does)."""
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            signal.signal(sig, on_sigterm)
+
+
+def find_7z(name, windows=WINDOWS):
+    """The 7z to run: NAME from PATH, else (Windows) 7z.exe where the 7-Zip installer puts it."""
+    found = shutil.which(name)
+    if found or not windows or name != "7z":
+        return found
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles(x86)")):
+        if base and os.path.isfile(os.path.join(base, "7-Zip", "7z.exe")):
+            return os.path.join(base, "7-Zip", "7z.exe")
+    return None
+
+
 def cmd_run(args):
-    for tool in (args.sevenzip, "rclone"):
-        if not shutil.which(tool):
-            sys.exit(f"{tool} is not installed")
+    sevenzip = find_7z(args.sevenzip)
+    if not sevenzip:
+        sys.exit(f"{args.sevenzip} is not installed" + (" (install 7-Zip, or pass --7z PATH\\7z.exe)" if WINDOWS else ""))
+    args.sevenzip = sevenzip
+    if not shutil.which("rclone"):
+        sys.exit("rclone is not installed")
     archive_pw = None if args.dry_run else get_archive_password(args)
     objects, db_path = ed.paths_from(args)
     private_dir(args.work)
     args.lock = lock(args.work)  # held until the process exits
-    signal.signal(signal.SIGTERM, on_sigterm)
-    signal.signal(signal.SIGHUP, on_sigterm)
+    catch_signals()
     tools = Tools(args.remote, archive_pw, args.sevenzip)
 
     manifest = Manifest(args.work)
@@ -402,7 +453,7 @@ def cmd_run(args):
         tools.upload(manifest.path, MANIFEST)
 
     build = os.path.join(args.work, "build")
-    shutil.rmtree(build, ignore_errors=True)  # leftovers of an interrupted run
+    shutil.rmtree(long_path(build), ignore_errors=True)  # leftovers of an interrupted run
     private_dir(build)
     todo = stale[:args.max_chunks] if args.max_chunks else stale
     had_failures = False
@@ -438,11 +489,11 @@ def cmd_run(args):
                            else "nothing uploaded") + " (retried next run)")
                     continue
                 tools.pack(root, local)
-                shutil.rmtree(root)
+                shutil.rmtree(long_path(root))
                 size = os.path.getsize(local)
                 tools.upload(local, archive)
             finally:
-                shutil.rmtree(root, ignore_errors=True)
+                shutil.rmtree(long_path(root), ignore_errors=True)
                 shutil.rmtree(root + ".partial", ignore_errors=True)
                 if os.path.exists(local):
                     os.unlink(local)
@@ -454,7 +505,7 @@ def cmd_run(args):
                 + (f"; {len(failed)} failed" if failed else ""))
         manifest.save()
         tools.upload(manifest.path, MANIFEST)
-    shutil.rmtree(build, ignore_errors=True)
+    shutil.rmtree(long_path(build), ignore_errors=True)
     left = len(stale) - len(todo)
     if not left:
         # archives that no chunk of the manifest names (left by a --force-new restart, or an upload's .partial):
@@ -507,7 +558,8 @@ def main(argv=None):
                    help="close a chunk at about this size (default 5120 MB = 5 GB); a bigger file gets a chunk of its own")
     p.add_argument("--max-chunks", type=int, default=0, help="upload at most this many chunks this run (default: all)")
     p.add_argument("--key-file", help="file whose first line is the archive password (default: $ARCHIVE_PASSWORD)")
-    p.add_argument("--7z", dest="sevenzip", default="7z", help="the 7z binary (default 7z; 7zz works too)")
+    p.add_argument("--7z", dest="sevenzip", default="7z", help="the 7z binary (default 7z, and on Windows "
+                   "C:\\Program Files\\7-Zip\\7z.exe when it is not in PATH; 7zz works too)")
     p.add_argument("--dry-run", action="store_true", help="list the chunks that would be uploaded; change nothing")
     p.add_argument("--force-new", action="store_true",
                    help="start a new chunks.json although the remote holds chunk archives (they get overwritten)")

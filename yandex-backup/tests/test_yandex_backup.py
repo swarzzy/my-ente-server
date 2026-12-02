@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -17,6 +19,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(REPO, "ente-decrypt", "tests"))
 import yandex_backup as yb  # noqa: E402
 from test_ente_decrypt import FakeBackup, PASSWORD, read  # noqa: E402
+import ente_decrypt as ed  # noqa: E402
 
 ARCHIVE_PW = "archive pw with spaces & $ymbols"
 
@@ -440,6 +443,72 @@ class TestSafety(Base):
         _, err = self.backup(rc=1)
         self.assertIn(f"file {bad} FAILED", err)
         self.assertEqual(self.restore()[0], {"A/good.jpg": b"good"})
+
+
+class TestWindows(Base):
+    """Windows cannot be run here: its differences are simulated."""
+
+    def test_plan_paths_are_the_same_on_every_os(self):
+        a = self.bk.album(1, self.master, "Trip")
+        self.bk.file(1, [a], b"x", "x.jpg")
+        self.bk.live(1, [a], b"i", b"v", "live.HEIC")
+        self.bk.write()
+        lib = ed.Library(ed.load_db(os.path.join(self.bk.root, "config")), PASSWORD)
+        plan = yb.plan_files(lib)
+        self.assertEqual(sorted(o for e in plan.values() for o in e["outs"]), ["Trip/live", "Trip/x.jpg"])
+        self.assertEqual(yb.native("/w", "Trip/x.jpg"), os.path.join("/w", "Trip", "x.jpg"))
+
+    def test_long_paths(self):
+        self.assertEqual(yb.long_path("C:\\w\\build", windows=True), "\\\\?\\C:\\w\\build")
+        self.assertEqual(yb.long_path("\\\\nas\\share\\w", windows=True), "\\\\?\\UNC\\nas\\share\\w")
+        self.assertEqual(yb.long_path("\\\\?\\C:\\w", windows=True), "\\\\?\\C:\\w")
+        self.assertEqual(yb.long_path("/w/build", windows=False), "/w/build")
+
+    def test_lock_with_msvcrt(self):
+        held = set()
+
+        def locking(fd, mode, n):
+            key = os.fstat(fd).st_ino
+            if key in held:
+                raise OSError("locked")
+            held.add(key)
+        fake = types.SimpleNamespace(LK_NBLCK=2, locking=locking)
+        os.makedirs(self.work)
+        with mock.patch.dict(sys.modules, {"msvcrt": fake}):
+            first = yb.lock(self.work, windows=True)
+            with self.assertRaises(SystemExit) as e:
+                yb.lock(self.work, windows=True)
+            self.assertIn("another run", str(e.exception.code))
+            first.close()
+
+    def test_signals_without_sighup(self):
+        got = []
+        fake = types.SimpleNamespace(SIGTERM=15, SIGBREAK=21, signal=lambda s, h: got.append(s))
+        with mock.patch.object(yb, "signal", fake):
+            yb.catch_signals()
+        self.assertEqual(got, [15, 21])
+
+    def test_7zip_found_where_its_installer_puts_it(self):
+        pf = os.path.join(self.tmp, "Program Files")
+        os.makedirs(os.path.join(pf, "7-Zip"))
+        exe = os.path.join(pf, "7-Zip", "7z.exe")
+        open(exe, "w").close()
+        with mock.patch.object(yb.shutil, "which", lambda n: None), mock.patch.dict(os.environ, {"ProgramFiles": pf}):
+            self.assertEqual(yb.find_7z("7z", windows=True), exe)
+            self.assertIsNone(yb.find_7z("7z", windows=False))
+
+    def test_non_ascii_password_refused_on_windows(self):
+        args = types.SimpleNamespace(key_file=None)
+        os.environ["ARCHIVE_PASSWORD"] = "пароль"
+        with mock.patch.object(yb, "WINDOWS", True), self.assertRaises(SystemExit):
+            yb.get_archive_password(args)
+        self.assertEqual(yb.get_archive_password(args), "пароль")  # fine elsewhere
+
+    def test_windows_reserved_names_are_renamed(self):
+        a = self.bk.album(1, self.master, "CON")
+        self.bk.file(1, [a], b"x", "nul.jpg")
+        self.backup()
+        self.assertEqual(self.restore()[0], {"_CON/_nul.jpg": b"x"})
 
 
 if __name__ == "__main__":
