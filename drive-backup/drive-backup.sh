@@ -121,7 +121,8 @@ cmd_run() {
   read -r n b < <(awk -F';' '{n++; b += $1} END {print n + 0, b + 0}' "$STATE/after")
   echo "$(date -Is) $n $b" >"$STATE/last-ok"
   log "synced: the backup holds $n files"
-  [[ -z $DRIVE_HC_URL ]] || curl -fsS -m 20 --retry 3 -o /dev/null "$DRIVE_HC_URL" || log "heartbeat ping failed"
+  # on stdin, not argv: any local user could read the URL with ps and ping in its place
+  [[ -z $DRIVE_HC_URL ]] || curl -fsS -m 20 --retry 3 -o /dev/null -K - <<<"url = \"$DRIVE_HC_URL\"" || log "heartbeat ping failed"
   [[ -f $STATE/verify-ok ]] && (($(hours_since "$(cat "$STATE/verify-ok")") < VERIFY_H)) && return 0
   # a file a device changes while it runs makes it fail once: only a second failure in a row alerts
   verify && return 0
@@ -161,8 +162,8 @@ cmd_restore() {
   load_config
   need=$(rc size --json "$DST" --b2-version-at "$utc" | grep -o '"bytes":[0-9]*' | cut -d: -f2) || die "cannot read the backup"
   (($(df --output=avail -B1 /var/tmp | tail -1) > need)) || die "the vault as of then needs $(numfmt --to=iec-i --suffix=B "$need"), more than /var/tmp has free"
-  out=/var/tmp/drive-restore-$(date +%F-%H%M%S)
-  install -d -m 700 "$out"
+  # mktemp: a fresh 700 folder with an unguessable name; a fixed name could be a symlink or folder another user made first
+  out=$(mktemp -d "/var/tmp/drive-restore-$(date +%F-%H%M%S)-XXXXXX") || die "cannot create the restore folder"
   rc copy "$DST" "$out" --b2-version-at "$utc" || die "restore failed"
   log "restored $(find "$out" -type f | wc -l) files as of $at into $out (open it with Cryptomator, or copy it back with a key that may write)"
 }

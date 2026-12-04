@@ -217,6 +217,9 @@ Unattended-Upgrade::Origins-Pattern {
 EOF
 }
 
+SSH_CIPHERS=chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com
+SSH_MACS=hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com
+SSH_PUBKEY_ALGS=ssh-ed25519,sk-ssh-ed25519@openssh.com
 # Create the passwordless-sudo admin user with its key, then harden sshd (key-only, no root) and verify it took effect.
 setup_ssh() {
   local home n i
@@ -232,6 +235,15 @@ EOF
   touch "$home/.ssh/authorized_keys"
   ensure_line "$home/.ssh/authorized_keys" "$ADMIN_SSH_PUBKEY"
   chown "$ADMIN_USER:$ADMIN_USER" "$home/.ssh/authorized_keys"; chmod 600 "$home/.ssh/authorized_keys"
+  # crypto: post-quantum hybrid key exchange first (mlkem768x25519 on OpenSSH 9.9+ / Debian 13, sntrup761x25519 on 9.0+ /
+  # Debian 12), only those this sshd knows; curve25519 stays last so a client without either can still log in. AEAD ciphers,
+  # encrypt-then-MAC MACs, ed25519 host and user keys only (no RSA, no NIST ECDSA).
+  local kex=() k
+  for k in mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com curve25519-sha256; do
+    ssh -Q kex 2>/dev/null | grep -qx "$k" && kex+=("$k")
+  done
+  ((${#kex[@]})) || die "ssh -Q kex lists none of the key exchanges this setup allows"
+  [[ -f /etc/ssh/ssh_host_ed25519_key ]] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
   write_file /etc/ssh/sshd_config.d/10-hardening.conf <<EOF
 Port $SSH_PORT
 PasswordAuthentication no
@@ -239,10 +251,19 @@ KbdInteractiveAuthentication no
 PermitRootLogin no
 AllowUsers $ADMIN_USER
 MaxAuthTries 3
+AuthenticationMethods publickey
+LoginGraceTime 30
+DisableForwarding yes
+KexAlgorithms $(IFS=,; echo "${kex[*]}")
+Ciphers $SSH_CIPHERS
+MACs $SSH_MACS
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKeyAlgorithms ssh-ed25519
+PubkeyAcceptedAlgorithms $SSH_PUBKEY_ALGS
 EOF
   sshd -t || die "sshd config invalid"
-  n=$(sshd -T | grep -Ec '^(port '"$SSH_PORT"'|passwordauthentication no|kbdinteractiveauthentication no|permitrootlogin no|allowusers '"$ADMIN_USER"'|maxauthtries 3)$' || true)
-  if ((n != 6)); then
+  n=$(sshd -T | grep -Ec '^(port '"$SSH_PORT"'|passwordauthentication no|kbdinteractiveauthentication no|permitrootlogin no|allowusers '"$ADMIN_USER"'|maxauthtries 3|authenticationmethods publickey|logingracetime 30|disableforwarding yes|kexalgorithms '"$(IFS=,; echo "${kex[*]}")"'|ciphers '"$SSH_CIPHERS"'|macs '"$SSH_MACS"'|hostkeyalgorithms ssh-ed25519|pubkeyacceptedalgorithms '"$SSH_PUBKEY_ALGS"')$' || true)
+  if ((n != 14)); then
     rm -f /etc/ssh/sshd_config.d/10-hardening.conf
     die "sshd -T does not show the hardening (no Include for sshd_config.d?); drop-in removed"
   fi
@@ -279,6 +300,9 @@ cmd_bootstrap() {
   local kf; kf=$(mktemp); printf '%s\n' "$ADMIN_SSH_PUBKEY" >"$kf"
   ssh-keygen -l -f "$kf" >/dev/null 2>&1 || { rm -f "$kf"; die "ADMIN_SSH_PUBKEY is not a valid public key (placeholder or truncated?); refusing, it would lock you out"; }
   rm -f "$kf"
+  # sshd accepts only ed25519 user keys (SSH_PUBKEY_ALGS): an RSA or ECDSA admin key would lock you out
+  [[ ,$SSH_PUBKEY_ALGS, == *",${ADMIN_SSH_PUBKEY%% *},"* ]] ||
+    die "ADMIN_SSH_PUBKEY is a ${ADMIN_SSH_PUBKEY%% *} key; sshd here accepts only ed25519 keys (ssh-keygen -t ed25519, or -t ed25519-sk for a FIDO2 key)"
   # some images leave the hostname unresolvable: sudo then warns on every call and some tools wait for DNS
   getent hosts "$(hostname)" >/dev/null || { echo "127.0.1.1 $(hostname)" >>/etc/hosts; log "added $(hostname) to /etc/hosts"; }
   log "updating packages"
@@ -1184,9 +1208,11 @@ EOF
 cmd_backup_setup() {
   load_env
   [[ -f $ENTE_DIR/museum.yaml ]] || die "run install first"
-  # the verify timer (and the daily check, with alerts on) runs ente-ops.sh from this folder as root
-  local own=("$SCRIPT_DIR/ente-ops.sh" "$SCRIPT_DIR/ente-setup.sh" "$ENV_FILE")
+  # the verify timer (and the daily check, with alerts on) runs the scripts in this folder as root, and the bot's
+  # install runs opsbot.sh: all of them, not only ente-ops.sh, must be root's alone
+  local own=("$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/*.py "$ENV_FILE")
   [[ ! -e $SECRETS_FILE ]] || own+=("$SECRETS_FILE")
+  [[ ! -e $OPSBOT_SH ]] || own+=("$OPSBOT_SH")
   root_only_writable "${own[@]}" ||
     die "root's timers run the scripts in $SCRIPT_DIR and read $ENV_FILE and $SECRETS_FILE: they must be root's alone (chown -R root: $SCRIPT_DIR; chmod -R go-w $SCRIPT_DIR)"
   install_rclone
