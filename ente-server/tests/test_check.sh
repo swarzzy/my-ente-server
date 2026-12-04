@@ -58,7 +58,9 @@ LISTEN 0      128         [::]:42876    [::]:* users:(("sshd",pid=758,fd=7))
 LISTEN 0      4096           *:80          *:* users:(("caddy",pid=740,fd=14))
 LISTEN 0      4096           *:443         *:* users:(("caddy",pid=740,fd=12))
 X
-  printf '%s\n' "port 42876" "passwordauthentication no" "permitrootlogin no" "maxauthtries 3" "allowusers ops" >"$T/sshd"
+  printf '%s\n' "port 42876" "passwordauthentication no" "permitrootlogin no" "maxauthtries 3" "allowusers ops" \
+    "kexalgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256" "hostkeyalgorithms ssh-ed25519" \
+    "pubkeyacceptedalgorithms ssh-ed25519,sk-ssh-ed25519@openssh.com" "disableforwarding yes" >"$T/sshd"
   printf '%s\n' "Status: active" "" "To                         Action      From" "42876/tcp                  ALLOW       Anywhere" >"$T/ufw"
   rm -f "$T/reboot-required"
 }
@@ -118,6 +120,10 @@ healthy; sed -i '/permitrootlogin/d' "$T/sshd"; run check_security
 check "root login allowed: one FAIL" 'one_fail "sshd expected: permitrootlogin no"' "$(cat "$T/out")"
 healthy; sed -i 's/allowusers ops/allowusers ops eve/' "$T/sshd"; run check_security
 check "another user allowed in: one FAIL" 'one_fail "sshd expected: allowusers ops"' "$(cat "$T/out")"
+healthy; sed -i 's/^kexalgorithms .*/kexalgorithms curve25519-sha256,diffie-hellman-group14-sha256/' "$T/sshd"; run check_security
+check "classical-only key exchange: one FAIL" 'one_fail "sshd expected: post-quantum kexalgorithms first"' "$(cat "$T/out")"
+healthy; sed -i 's/^pubkeyacceptedalgorithms .*/pubkeyacceptedalgorithms ssh-ed25519,rsa-sha2-512/' "$T/sshd"; run check_security
+check "RSA user keys accepted: one FAIL" 'one_fail "sshd expected: pubkeyacceptedalgorithms"' "$(cat "$T/out")"
 healthy; SSHD_DOWN=1 run check_security
 check "sshd not listening: one FAIL" 'one_fail "sshd not listening on 42876"' "$(cat "$T/out")"
 echo "Status: inactive" >"$T/ufw"; run check_security

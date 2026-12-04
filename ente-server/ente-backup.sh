@@ -66,6 +66,7 @@ else echo "ERROR: config copy to the photo bucket failed" >&2; rc=1; fi
 # heartbeat (healthchecks.io, Better Stack, ...): only after a fully good run. A failed ping does not fail the backup
 # (that would send a false "backup failed"); the heartbeat service notices the missing ping and alerts by itself.
 if [[ -n $HC_URL ]]; then
-  if curl -fsS -m 15 --retry 3 --retry-all-errors -o /dev/null "$HC_URL"; then date -Is > "$STATE/hc-ok"; rm -f "$STATE/hc-fail"
+  # the URL is a secret (whoever has it can ping): on stdin, not argv, where any local user could read it with ps
+  if curl -fsS -m 15 --retry 3 --retry-all-errors -o /dev/null -K - <<<"url = \"$HC_URL\""; then date -Is > "$STATE/hc-ok"; rm -f "$STATE/hc-fail"
   else echo "WARNING: heartbeat ping to HC_URL failed; the backup itself succeeded" >&2; date -Is > "$STATE/hc-fail"; fi
 fi

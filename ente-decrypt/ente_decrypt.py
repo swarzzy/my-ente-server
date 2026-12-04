@@ -649,7 +649,9 @@ def cmd_run(args):
     objects, db_path = paths_from(args)
     db = load_db(db_path)
     lib = Library(db, get_password(), args.user_id)
-    os.makedirs(args.out, exist_ok=True)
+    # decrypted photos are private: new folders 0700 and files 0600 for other local users (POSIX; Windows ignores it)
+    os.umask(0o077)
+    os.makedirs(args.out, mode=0o700, exist_ok=True)
     state = StateLog(args.out)
     if not args.dry_run:
         state.start(lib.user_id)

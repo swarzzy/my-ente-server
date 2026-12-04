@@ -90,7 +90,7 @@ Photos stay end-to-end encrypted by the Ente apps; the server never sees plainte
 
 | Function | What it does | What to test |
 | --- | --- | --- |
-| SSH | Key-only login for one admin user on a custom port; no root, no passwords, 3 tries; fail2ban. | Password and root logins refused; `check` FAILs if a setting changes. |
+| SSH | Key-only login (ed25519 only) for one admin user on a custom port; no root, no passwords, 3 tries, no forwarding; post-quantum key exchange first, AEAD ciphers, ed25519 host key; fail2ban. | Password and root logins refused; `check` FAILs if a setting changes. |
 | Firewall and ports | ufw allows only SSH, 80, 443 (plus the VPN's UDP port). Docker bypasses ufw, so all Ente ports bind to 127.0.0.1. | `check` FAILs on any TCP port reachable from outside except SSH, 80, 443. |
 | TLS and headers | Caddy gets Let's Encrypt certificates; HSTS, nosniff, no-referrer, frame denial; CSP in report-only mode if enabled. Caddy's admin API is a local socket only root and Caddy can write to. | Certificates valid; headers present; admin API closed to other users. |
 | Pinned images | Ente images run by digest; nothing changes version unless `update` runs. | Pins survive `install` re-runs; `restore` runs the builds that made the dump. |

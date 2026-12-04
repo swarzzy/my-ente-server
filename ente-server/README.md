@@ -42,7 +42,7 @@ them) and stops naming any that a command needs but is missing; it never logs th
    `BACKUP_PASSPHRASE` encrypts the config backup: keep it in a password manager, without it the backup is unreadable.
 4. **As root:** `./ente-setup.sh deploy` = `bootstrap` + `install` + `backup-setup`. About 5 minutes. Run it in `tmux` (or `nohup`):
    bootstrap moves sshd, and a dropped SSH session would stop it half-way (re-running it is safe).
-   - `bootstrap`: updates, `ADMIN_USER` (sudo, key only), sshd hardening (no passwords, no root login, port `SSH_PORT`, default 22), UFW `SSH_PORT`/80/443, LLMNR/mDNS off (some images run `systemd-resolved` with them on, listening on port 5355),
+   - `bootstrap`: updates, `ADMIN_USER` (sudo, key only), sshd hardening (no passwords, no root login, port `SSH_PORT`, default 22; post-quantum key exchange first (mlkem768x25519, else sntrup761x25519), AEAD ciphers, ed25519 host and user keys only, no forwarding: `ADMIN_SSH_PUBKEY` must be `ssh-ed25519` or `sk-ssh-ed25519`), UFW `SSH_PORT`/80/443, LLMNR/mDNS off (some images run `systemd-resolved` with them on, listening on port 5355),
      unattended upgrades (reboot 02:00 only when needed), 2 GB swap, fail2ban. A full upgrade: if it installs a new kernel it says so;
      reboot once deploy is done (`ente-vpn.sh` needs the running kernel's headers).
      The admin key is validated first (a placeholder or truncated key is refused, since it would lock you out).
@@ -186,7 +186,7 @@ Every FAIL is something that can break by itself and that nothing else reports:
 - services: museum, web and postgres healthy; sign-ups closed (WARN until `lockdown`); a WARN when an Ente image is over 60 days old;
 - web: Caddy running, `api./ping`, `web.`, `albums.` and any `WEB_APPS` answer, their certificates valid for at least 20 more days (Caddy renews at 30);
 - security: nothing reachable over TCP from outside but SSH, 80 and 443 (Docker bypasses UFW, so this is what keeps Postgres
-  private), sshd settings, UFW active and allowing SSH;
+  private), sshd settings (including the post-quantum key exchange and ed25519-only keys), UFW active and allowing SSH;
 - photo bucket reachable, CORS for the web app (the bucket museum uses, from `museum.yaml`; a WARN if `ente-setup.env` names
   another one, i.e. `S3_*` was edited without re-running `install`); the add-ons' own checks while installed;
 - backup: the last good backup and the config copy in the photo bucket under 36 h old, the last good `verify` under 45 days, no

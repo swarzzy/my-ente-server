@@ -118,6 +118,14 @@ check_security() {
     grep -qx "$s" <<<"$out" || miss+="${miss:+, }$s"
   done
   if [[ -z $miss ]]; then ok "sshd: keys only, no root, 3 tries, only $ADMIN_USER"; else bad "sshd expected: $miss"; fi
+  # crypto (bootstrap's drop-in): a post-quantum key exchange first, ed25519 keys only, no forwarding
+  miss=
+  grep -qE '^kexalgorithms (mlkem768x25519-sha256|sntrup761x25519-sha512)' <<<"$out" || miss+="post-quantum kexalgorithms first"
+  for s in "pubkeyacceptedalgorithms $SSH_PUBKEY_ALGS" "hostkeyalgorithms ssh-ed25519" "disableforwarding yes"; do
+    grep -qx "$s" <<<"$out" || miss+="${miss:+, }$s"
+  done
+  if [[ -z $miss ]]; then ok "sshd: post-quantum key exchange, ed25519 keys only, no forwarding"
+  else bad "sshd expected: $miss (sudo bash ente-setup.sh bootstrap writes them)"; fi
   if [[ -n $(ss -Htln "sport = :$SSH_PORT") ]]; then ok "sshd listening on $SSH_PORT"; else bad "sshd not listening on $SSH_PORT"; fi
   out=$(ufw status 2>/dev/null || true)
   if ! grep -q '^Status: active' <<<"$out"; then bad "ufw inactive"
@@ -145,6 +153,8 @@ check_addons() {
     [[ -e $marker || ( -n $legacy && -e $legacy ) ]] || continue
     echo "== $name"
     if [[ ! -f $SCRIPT_DIR/$script ]]; then bad "the $name is installed but $script is not next to $0"; continue; fi
+    # it runs as root here: refuse a script another account could have changed
+    if ! out=$(root_only_writable "$SCRIPT_DIR/$script" 2>&1); then bad "not running $script as root: $out"; continue; fi
     out=$(bash "$SCRIPT_DIR/$script" check 2>&1) && rc=0 || rc=$?
     printf '%s\n' "$out"
     FAILS=$((FAILS + $(grep -c '^  FAIL' <<<"$out" || true)))
